@@ -282,6 +282,33 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(len(MockAPI.seen) - before, 1)
 
+    def test_mapping_forms(self):
+        """mapping in settings may be an object, inline JSON string or file path."""
+        base = {"url": "http://127.0.0.1:%d" % self.port, "token": "TEST",
+                "apply": True}
+        for label, mapping in (
+            ("object", {"date": "date", "amount": "amount"}),
+            ("inline-json", '{"date": "date", "amount": "amount"}'),
+            ("file-path", "MAPPING_FILE"),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                if mapping == "MAPPING_FILE":
+                    mpath = os.path.join(d, "mymap.json")
+                    with open(mpath, "w") as fh:
+                        json.dump({"date": "date", "amount": "amount"}, fh)
+                    mapping = mpath
+                csv = self.write_csv(d, rows=10)
+                settings = os.path.join(d, "settings.json")
+                with open(settings, "w") as fh:
+                    json.dump(dict(base, mapping=mapping), fh)
+                before = len(MockAPI.seen)
+                r = subprocess.run(
+                    [sys.executable, SCRIPT, csv, "--settings", settings],
+                    capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, label + ": " + r.stderr)
+                self.assertIn("10 transactions pushed", r.stdout)
+                self.assertEqual(len(MockAPI.seen) - before, 1)
+
     def test_unknown_settings_key_warns(self):
         with tempfile.TemporaryDirectory() as d:
             csv = self.write_csv(d, rows=5)

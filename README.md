@@ -152,6 +152,17 @@ Commandline-argumenten gaan vóór de settingsfile: met
 `--settings settings.json --apply` forceer je bijvoorbeeld een echte
 import terwijl de file `false` zegt.
 
+De `mapping` in de settingsfile mag drie vormen hebben:
+
+```json
+"mapping": { "date": "Boekdatum" }                                  // 1. direct object
+"mapping": "{ \"date\": \"Boekdatum\" }"                             // 2. inline JSON-tekst
+"mapping": "/pad/naar/mapping.json"                                 // 3. pad naar een JSON-bestand
+```
+
+Bij een pad wordt het bestand ingelezen; bij inline JSON direct gebruikt.
+Ook `--mapping` op de commandline ondersteunt deze drie vormen.
+
 > **Let op:** de API-key staat in dit bestand. Zet `settings.json` dus
 > nooit in een publieke map of git-repository, en beperk de
 > bestandsrechten (bijv. `chmod 600 settings.json`).
