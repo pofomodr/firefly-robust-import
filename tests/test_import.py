@@ -282,6 +282,57 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(len(MockAPI.seen) - before, 1)
 
+    def test_retry_errors(self):
+        """--retry-errors re-pushes failed batches and clears them from the file."""
+        import contextlib
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=60)
+
+            class RejectAll(MockAPI.Handler):
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", 0))
+                    self.rfile.read(n)
+                    body = b'{"message":"nope"}'
+                    self.send_response(422)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            down = MockAPI(("127.0.0.1", 0), RejectAll)
+            threading.Thread(target=down.serve_forever, daemon=True).start()
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv,
+                 "--url", "http://127.0.0.1:%d" % down.server_address[1],
+                 "--token", "TEST", "--apply"],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            down.shutdown()
+
+            errs = json.load(open(csv + ".errors.json"))
+            self.assertEqual(len(errs), 2)
+            self.assertEqual(sum(len(e["rows"]) for e in errs), 60)
+
+            r2 = subprocess.run(
+                [sys.executable, SCRIPT, csv,
+                 "--url", "http://127.0.0.1:%d" % self.port,
+                 "--token", "TEST", "--apply", "--retry-errors"],
+                capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("60 transactions pushed", r2.stdout)
+            self.assertIn("0 batches still failing", r2.stdout)
+            with open(csv + ".errors.json") as fh:
+                self.assertEqual(json.load(fh), [])
+
+    def test_retry_errors_no_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=5)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv, "--url", "http://127.0.0.1:1",
+                 "--token", "TEST", "--apply", "--retry-errors"],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("No errors file found", r.stdout)
+
     def test_mapping_forms(self):
         """mapping in settings may be an object, inline JSON string or file path."""
         base = {"url": "http://127.0.0.1:%d" % self.port, "token": "TEST",

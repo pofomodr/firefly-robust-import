@@ -216,6 +216,8 @@ def main():
     ap.add_argument("--error-file", help="JSON file to write rejected rows to (default <csv>.errors.json)")
     ap.add_argument("--apply", action="store_true", help="Actually POST to Firefly III (default: dry-run to stderr only)")
     ap.add_argument("--resume", action="store_true", help="Skip the first N rows recorded in the state file")
+    ap.add_argument("--retry-errors", action="store_true",
+                    help="Re-push only the failed batches from the errors file, then update it")
     args = ap.parse_args()
 
     settings = {}
@@ -240,8 +242,38 @@ def main():
     args.encoding = args.encoding or "utf-8"
     py_fmt = php_date_to_python(args.date_format)
     state = State((args.error_file or args.csv_file) + ".state.json")
+    err_path = args.error_file or (args.csv_file + ".errors.json")
 
     ff = Firefly(args.url, args.token, dry_run=not args.apply)
+
+    if args.retry_errors:
+        if not os.path.exists(err_path):
+            print("No errors file found at %s" % err_path)
+            return
+        with open(err_path, encoding="utf-8") as fh:
+            old_errors = json.load(fh)
+        retry = [e for e in old_errors if e.get("rows")]
+        kept = [e for e in old_errors if not e.get("rows")]
+        print("Retrying %d failed batches (%d rows) from %s"
+              % (len(retry), sum(len(e["rows"]) for e in retry), err_path))
+        still_failed = []
+        pushed = 0
+        for e in retry:
+            payload = {"error_if_duplicate_hash": True, "transactions": e["rows"]}
+            ok, msg = ff.push_batch(payload)
+            if ok:
+                pushed += len(e["rows"])
+            else:
+                still_failed.append(e)
+        with open(err_path, "w", encoding="utf-8") as fh:
+            json.dump(kept + still_failed, fh, indent=2, ensure_ascii=False)
+        print("Done: %d transactions pushed, %d batches still failing%s."
+              % (pushed, len(still_failed), " (DRY RUN)" if not args.apply else ""))
+        if still_failed:
+            print("Remaining failures written to %s" % err_path)
+            sys.exit(1)
+        return
+
     errors = list(state.errors)
     batch, batch_first = [], None
     skipped = 0
@@ -290,14 +322,14 @@ def main():
     state.save(done, errors)
     print(file=sys.stderr)
 
-    err_path = args.error_file or (args.csv_file + ".errors.json")
-    with open(err_path, "w", encoding="utf-8") as fh:
+    err_file = args.error_file or (args.csv_file + ".errors.json")
+    with open(err_file, "w", encoding="utf-8") as fh:
         json.dump(errors, fh, indent=2, ensure_ascii=False)
 
     print("Done: %d rows processed, %d transactions pushed%s."
           % (done, total_pushed, " (DRY RUN)" if not args.apply else ""))
     if errors:
-        print("%d batch/row errors written to %s" % (len(errors), err_path))
+        print("%d batch/row errors written to %s" % (len(errors), err_file))
         sys.exit(1)
 
 

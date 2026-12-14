@@ -182,6 +182,7 @@ Ook `--mapping` op de commandline ondersteunt deze drie vormen.
 | `--error-file` | `<csv>.errors.json` | Pad waar geweigerde rijen/batches heen worden geschreven |
 | `--apply` | uit | Voer de echte import uit; zonder deze vlag is het een dry-run |
 | `--resume` | uit | Sla de rijen over die de vorige run al verwerkte (state-file) |
+| `--retry-errors` | uit | Stuur alleen de mislukte batches uit het errors-bestand opnieuw en werk het bij |
 | `--help` | — | Toon alle opties in de terminal |
 
 Instellingen die in de settingsfile een andere naam hebben: `mapping`
