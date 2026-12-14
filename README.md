@@ -133,7 +133,15 @@ mee te geven:
 }
 ```
 
-Sla dit op als `settings.json` **naast je CSV-bestand** — dan wordt het
+Kopieer het meegeleverde voorbeeldbestand als startpunt:
+
+```bash
+cp default.settings.json settings.json
+chmod 600 settings.json
+```
+
+Pas `url`, `token` en de kolomkoppen uit jouw CSV aan. Sla het op als
+`settings.json` **naast je CSV-bestand** — dan wordt het
 automatisch gevonden — of geef het expliciet mee:
 
 ```bash

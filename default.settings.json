@@ -1,0 +1,26 @@
+{
+  "url": "https://your-firefly-instance.example.com",
+  "token": "PASTE-YOUR-PERSONAL-ACCESS-TOKEN-HERE",
+  "mapping": {
+    "date": "Boekdatum",
+    "description": "Omschrijving",
+    "amount": "Bedrag",
+    "source_account": "Rekening",
+    "source_account_iban": "IBAN",
+    "destination_account": "Tegenrekening",
+    "destination_account_iban": "Tegenrekening IBAN",
+    "currency_code": "Munt",
+    "category_name": "Categorie",
+    "budget_name": "Budget",
+    "bill_name": "Contract",
+    "tags": "Tags",
+    "notes": "Notitie",
+    "type": "Type"
+  },
+  "date_format": "d-m-Y",
+  "delimiter": ";",
+  "encoding": "utf-8",
+  "error_file": null,
+  "apply": false,
+  "resume": false
+}
