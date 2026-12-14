@@ -109,15 +109,65 @@ gestopt. Dubbele transacties worden door Firefly III geweigerd
 (`error_if_duplicate_hash`), dus twee keer dezelfde rij leidt niet tot
 duplicaten.
 
-## Overige opties
+## Settingsfile (aanbevolen)
 
-| Optie | Betekenis |
-|---|---|
-| `--delimiter ";"` | Ander CSV-scheidingsteken (standaard `,`) |
-| `--encoding "iso-8859-1"` | Andere tekencodering (standaard `utf-8`) |
-| `--error-file fouten.json` | Apart pad voor het foutenrapport |
-| `--resume` | Hervat na een onderbroken run |
-| `--apply` | Schrijf echt weg (zonder deze vlag: dry-run) |
+Zet alle instellingen — inclusief de Firefly III API-key — in eenmalig in
+een JSON-bestand, zodat je niet elke keer de URL, token en mapping hoeft
+mee te geven:
+
+```json
+{
+  "url": "https://jouw-firefly.local",
+  "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIs...",
+  "mapping": {
+    "date": "Boekdatum",
+    "description": "Omschrijving",
+    "amount": "Bedrag",
+    "source_account": "Rekening",
+    "destination_account": "Tegenrekening"
+  },
+  "date_format": "d-m-Y",
+  "delimiter": ";",
+  "encoding": "utf-8",
+  "apply": false
+}
+```
+
+Sla dit op als `settings.json` **naast je CSV-bestand** — dan wordt het
+automatisch gevonden — of geef het expliciet mee:
+
+```bash
+python3 firefly_csv_import.py bank.csv --settings settings.json
+```
+
+Commandline-argumenten gaan vóór de settingsfile: met
+`--settings settings.json --apply` forceer je bijvoorbeeld een echte
+import terwijl de file `false` zegt.
+
+> **Let op:** de API-key staat in dit bestand. Zet `settings.json` dus
+> nooit in een publieke map of git-repository, en beperk de
+> bestandsrechten (bijv. `chmod 600 settings.json`).
+
+## Alle commandline opties
+
+| Optie | Default | Betekenis |
+|---|---|---|
+| `csv_file` | — | Positie-argument: pad naar het CSV-bestand |
+| `--settings` | auto | JSON-settingsfile met alle opties hieronder (auto: `settings.json` naast de CSV). CLI-argumenten hebben voorrang |
+| `--url` | — | Basis-URL van Firefly III, bijv. `https://firefly.local` |
+| `--token` | — | Persoonlijke API-token (Options → OAuth → Personal Access Tokens) |
+| `--mapping` | — | Kolommapping: inline JSON (`'{"date":"Boekdatum"}'`) of pad naar JSON-bestand |
+| `--date-format` | `Y-m-d` | PHP-datumformaat van de datumkolom, bijv. `d-m-Y` of `d/m/Y` |
+| `--delimiter` | `,` | Scheidingsteken van het CSV-bestand |
+| `--encoding` | `utf-8` | Tekencodering van het CSV-bestand, bijv. `iso-8859-1` |
+| `--error-file` | `<csv>.errors.json` | Pad waar geweigerde rijen/batches heen worden geschreven |
+| `--apply` | uit | Voer de echte import uit; zonder deze vlag is het een dry-run |
+| `--resume` | uit | Sla de rijen over die de vorige run al verwerkte (state-file) |
+| `--help` | — | Toon alle opties in de terminal |
+
+Instellingen die in de settingsfile een andere naam hebben: `mapping`
+mag een object zijn (in plaats van een pad), en `date_format`,
+`error_file` heten daar met underscores (`--date-format` ↔ `"date_format"`).
 
 ## Tips bij problemen
 
