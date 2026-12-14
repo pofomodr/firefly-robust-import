@@ -164,29 +164,80 @@ class State:
         os.replace(tmp, self.path)
 
 
+SETTINGS_KEYS = {
+    "url": "url", "token": "token", "mapping": "mapping",
+    "mapping_file": "mapping", "date_format": "date_format",
+    "delimiter": "delimiter", "encoding": "encoding",
+    "error_file": "error_file", "apply": "apply", "resume": "resume",
+}
+
+
+def load_settings(path):
+    """Load a settings JSON file and return a dict of option name -> value."""
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise SystemExit("Settings file %s must contain a JSON object" % path)
+    settings = {}
+    for key, arg in SETTINGS_KEYS.items():
+        if key in data:
+            settings[arg] = data[key]
+    unknown = sorted(set(data) - set(SETTINGS_KEYS))
+    if unknown:
+        print("Warning: unknown settings ignored: %s" % ", ".join(unknown), file=sys.stderr)
+    return settings
+
+
+def load_mapping(value):
+    """Value may be inline JSON, a mapping object (from settings) or a file path."""
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return value
+    if value.strip().startswith("{"):
+        return json.loads(value)
+    with open(value, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 # --------------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(description="Chunked CSV importer for Firefly III")
     ap.add_argument("csv_file")
-    ap.add_argument("--url", required=True, help="Firefly III base URL, e.g. http://firefly.local")
-    ap.add_argument("--token", required=True, help="Personal access token (OAuth > personal access tokens)")
-    ap.add_argument("--mapping", help="JSON file: maps Firefly roles to CSV column headers, e.g. {\"date\":\"Boekdatum\"}")
-    ap.add_argument("--date-format", default="Y-m-d", help="PHP-style date format of the date column (default Y-m-d)")
-    ap.add_argument("--delimiter", default=",", help="CSV delimiter (default ,)")
-    ap.add_argument("--encoding", default="utf-8")
+    ap.add_argument("--settings", help="JSON settings file with any of the options below "
+                                       "(command-line arguments take precedence)")
+    ap.add_argument("--url", help="Firefly III base URL, e.g. http://firefly.local")
+    ap.add_argument("--token", help="Personal access token (OAuth > personal access tokens)")
+    ap.add_argument("--mapping", help="Inline JSON or JSON file: maps Firefly roles to CSV column headers")
+    ap.add_argument("--date-format", help="PHP-style date format of the date column (default Y-m-d)")
+    ap.add_argument("--delimiter", help="CSV delimiter (default ,)")
+    ap.add_argument("--encoding", help="CSV file encoding (default utf-8)")
     ap.add_argument("--error-file", help="JSON file to write rejected rows to (default <csv>.errors.json)")
     ap.add_argument("--apply", action="store_true", help="Actually POST to Firefly III (default: dry-run to stderr only)")
     ap.add_argument("--resume", action="store_true", help="Skip the first N rows recorded in the state file")
     args = ap.parse_args()
 
-    mapping = {}
-    if args.mapping:
-        if args.mapping.strip().startswith("{"):
-            mapping = json.loads(args.mapping)
-        else:
-            with open(args.mapping, encoding="utf-8") as fh:
-                mapping = json.load(fh)
+    settings = {}
+    if args.settings:
+        settings = load_settings(args.settings)
+    else:
+        # look for settings.json next to the CSV as a convenience default
+        default_settings = os.path.join(os.path.dirname(os.path.abspath(args.csv_file)), "settings.json")
+        if os.path.exists(default_settings):
+            settings = load_settings(default_settings)
+
+    for arg, value in settings.items():
+        if getattr(args, arg) in (None, False):
+            setattr(args, arg, value)
+
+    if not args.url or not args.token:
+        ap.error("--url and --token are required (directly or via a settings file)")
+
+    mapping = load_mapping(args.mapping)
+    args.date_format = args.date_format or "Y-m-d"
+    args.delimiter = args.delimiter or ","
+    args.encoding = args.encoding or "utf-8"
     py_fmt = php_date_to_python(args.date_format)
     state = State((args.error_file or args.csv_file) + ".state.json")
 

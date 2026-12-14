@@ -12,6 +12,9 @@ import socketserver
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import firefly_csv_import as fci
 
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "firefly_csv_import.py")
+
 
 class TestDateFormat(unittest.TestCase):
     def test_php_to_python(self):
@@ -215,6 +218,82 @@ class TestEndToEnd(unittest.TestCase):
                 errs = json.load(fh)
             self.assertIn("HTTP 422", errs[0]["error"])
             srv2.shutdown()
+
+    def test_settings_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=10)
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({
+                    "url": "http://127.0.0.1:%d" % self.port,
+                    "token": "TEST",
+                    "mapping": {"date": "date", "description": "description",
+                                "amount": "amount", "source_account": "source_account"},
+                    "date_format": "Y-m-d",
+                    "apply": True,
+                }, fh)
+            before = len(MockAPI.seen)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv, "--settings", settings],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("10 transactions pushed", r.stdout)
+            self.assertEqual(len(MockAPI.seen) - before, 1)
+
+    def test_settings_cli_overrides(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=10)
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({"url": "http://127.0.0.1:1", "token": "FROM_SETTINGS",
+                           "apply": False}, fh)
+            before = len(MockAPI.seen)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv, "--settings", settings,
+                 "--url", "http://127.0.0.1:%d" % self.port, "--token", "TEST",
+                 "--apply"],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(MockAPI.seen) - before, 1)
+
+    def test_settings_missing_url_token_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=10)
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({"date_format": "Y-m-d"}, fh)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv, "--settings", settings],
+                capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--url and --token are required", r.stderr)
+
+    def test_settings_auto_discovered_next_to_csv(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=10)
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({"url": "http://127.0.0.1:%d" % self.port,
+                           "token": "TEST", "apply": True}, fh)
+            before = len(MockAPI.seen)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(MockAPI.seen) - before, 1)
+
+    def test_unknown_settings_key_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=5)
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({"url": "http://127.0.0.1:%d" % self.port,
+                           "token": "TEST", "bogus_key": 1}, fh)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, csv, "--settings", settings],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("unknown settings ignored: bogus_key", r.stderr)
 
 
 if __name__ == "__main__":
