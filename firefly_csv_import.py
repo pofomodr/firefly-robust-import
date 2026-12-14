@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Chunked CSV importer for Firefly III.
 
-Reads a (very large) CSV file as a stream, groups transactions into
-batches of at most 50 and pushes each batch to the Firefly III API.
-Because each HTTP call is small and the script runs from the CLI,
-web-server timeouts (the reason the built-in importer fails on big
-files) no longer apply. Progress is saved to a state file, so an
-interrupted run resumes where it stopped.
+Reads a (very large) CSV file as a stream and pushes each row to the
+Firefly III API as its own transaction (the API treats the "transactions"
+array of one call as a single transaction, whose splits must all share the
+same type — so one POST per row). Rows are buffered in batches of at most
+50 for progress reporting and state saving. Progress is saved to a state
+file, so an interrupted run resumes where it stopped.
 
 Requires: Python 3.8+ (stdlib only, requests not needed: urllib is used).
 
@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-BATCH_SIZE = 50          # Firefly III hard limit: max 50 transaction "splits" per call
+BATCH_SIZE = 50          # rows buffered between state saves / progress prints (one POST per row)
 RETRY_MAX = 5
 RETRY_WAIT = 2           # seconds, doubles each retry
 API_PATH = "/api/v1/transactions"
@@ -60,6 +60,8 @@ class Firefly:
             except urllib.error.HTTPError as e:
                 detail = e.read().decode("utf-8", "replace")
                 if 400 <= e.code < 500 and e.code not in (408, 429):
+                    if "duplicate" in detail.lower():
+                        return True, "duplicate skipped"
                     return False, "HTTP %d: %s" % (e.code, detail[:500])
                 if attempt >= RETRY_MAX:
                     return False, "HTTP %d after %d retries: %s" % (e.code, RETRY_MAX, detail[:500])
@@ -68,6 +70,56 @@ class Firefly:
                     return False, "connection error: %s" % e
             attempt += 1
             time.sleep(RETRY_WAIT * (2 ** (attempt - 1)))
+
+    def request(self, method, path, payload=None):
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(self.base + path, data=body,
+                                     headers=self.headers, method=method)
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def ensure_account(self, name, iban, currency):
+        """Resolve the own ASSET account: by IBAN, else by name, else create it.
+
+        Returns (id, name). Only asset accounts are eligible (a revenue or
+        expense account that happens to carry the IBAN is never used). The
+        transaction API resolves accounts by id/name only (source_iban is
+        not part of TransactionSplitStore), so splits should reference the
+        returned id.
+        """
+        page = 1
+        asset_by_iban = asset_by_name = None
+        other_with_iban = None
+        while page <= 20:
+            data = self.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
+            for acc in data.get("data", []):
+                attrs = acc.get("attributes", {})
+                acc_iban = (attrs.get("iban") or "").replace(" ", "")
+                if acc_iban == iban and attrs.get("type") != "asset":
+                    other_with_iban = acc
+                if attrs.get("type") != "asset":
+                    continue
+                if acc_iban == iban:
+                    asset_by_iban = acc
+                if attrs.get("name") == name:
+                    asset_by_name = acc
+            if len(data.get("data", [])) < 50:
+                break
+            page += 1
+        if other_with_iban:
+            print("Warning: IBAN %s staat op non-asset account id=%s (%s); wordt genegeerd"
+                  % (iban, other_with_iban["id"], other_with_iban["attributes"].get("type")),
+                  file=sys.stderr)
+        if asset_by_iban:
+            return asset_by_iban["id"], asset_by_iban["attributes"]["name"]
+        if asset_by_name:
+            return asset_by_name["id"], asset_by_name["attributes"]["name"]
+        res = self.request("POST", "/api/v1/accounts", {
+            "name": name, "type": "asset", "iban": iban,
+            "currency_code": currency or "EUR",
+        })
+        acc = res.get("data", {})
+        return acc.get("id"), acc.get("attributes", {}).get("name")
 
 
 # ------------------------------------------------------------ row -> payload
@@ -93,41 +145,105 @@ def php_date_to_python(fmt):
     return "".join(out)
 
 
-def build_split(row, headers, mapping, date_fmt):
+# Extra TransactionSplitStore fields, passed through to the API when mapped in settings
+OPTIONAL_SPLIT_FIELDS = [
+    "internal_reference", "external_url", "reconciled",
+    "interest_date", "book_date", "process_date", "due_date", "payment_date", "invoice_date",
+    "sepa_cc", "sepa_ct_op", "sepa_ct_id", "sepa_db", "sepa_country", "sepa_ep", "sepa_ci", "sepa_batch_id",
+]
+
+
+def normalize_nl_amount(raw):
+    """Convert Dutch amount notation ('-1.234,56') to Firefly notation ('1234.56').
+
+    Returns (amount, sign) where sign is -1 or +1.
+    """
+    s = raw.strip()
+    sign = 1
+    if s.startswith("-"):
+        sign, s = -1, s[1:]
+    elif s.startswith("+"):
+        s = s[1:]
+    return s.replace(".", "").replace(",", "."), sign
+
+
+def build_split(row, headers, mapping, date_fmt, number_format="standard", own_name="", own_id=None,
+                resolve_cp=None):
     """Convert one CSV row to a Firefly III transaction-split dict."""
     rec = dict(zip(headers, row))
-    get = lambda k: (rec.get(mapping.get(k, k) or "") or "").strip()
 
-    ttype = (get("type") or "withdrawal").lower()
-    if ttype not in ("withdrawal", "deposit", "transfer"):
+    def get(k):
+        cols = mapping.get(k, k)
+        if isinstance(cols, list):   # join several CSV columns into one field
+            parts = [(rec.get(c) or "").strip() for c in cols]
+            return " ".join(p for p in parts if p)
+        return (rec.get(cols or "") or "").strip()
+
+    amount = get("amount")
+    sign = 1
+    if number_format == "nl" and amount:
+        amount, sign = normalize_nl_amount(amount)
+
+    raw_type = get("type").lower()
+    if raw_type in ("withdrawal", "deposit", "transfer"):
+        ttype = raw_type
+    elif number_format == "nl" and raw_type == "tb":   # Rabobank code for transfer
+        ttype = "transfer"
+    elif number_format == "nl" and amount:
+        ttype = "withdrawal" if sign < 0 else "deposit"  # derive from the sign
+    else:
         ttype = "withdrawal"
+
+    famount = get("foreign_amount")
+    if number_format == "nl" and famount:
+        famount = normalize_nl_amount(famount)[0]
 
     split = {
         "type": ttype,
         "date": get("date"),
-        "amount": get("amount"),
+        "amount": amount,
         "description": get("description") or "(no description)",
         "currency_code": get("currency_code") or None,
         "foreign_currency_code": get("foreign_currency_code") or None,
-        "foreign_amount": get("foreign_amount") or None,
+        "foreign_amount": famount or None,
         "category_name": get("category_name") or None,
         "budget_name": get("budget_name") or None,
         "bill_name": get("bill_name") or None,
         "tags": [t for t in get("tags").split(",") if t],
         "notes": get("notes") or None,
     }
-    src = get("source_account")
-    dst = get("destination_account")
-    if src:
-        split["source_name"] = src
-    if dst:
-        split["destination_name"] = dst
-    src_iban = get("source_account_iban")
+    # Firefly defines source/destination by direction: for a withdrawal the own
+    # account is the source, for a deposit the destination. Transfers follow the
+    # sign too (+ amount: own account is the destination). The transaction API has
+    # no iban fields on TransactionSplitStore, so the own account is referenced by
+    # id; the counterparty by name (auto-created for withdrawal/deposit) unless a
+    # transfer resolves it to an existing asset account via IBAN.
+    cp = get("destination_account") or get("description")
+    own = own_name or get("source_account")
     dst_iban = get("destination_account_iban")
-    if src_iban:
-        split["source_iban"] = src_iban
-    if dst_iban:
-        split["destination_iban"] = dst_iban
+    if ttype == "deposit" or (ttype == "transfer" and sign > 0):
+        own_field, cp_field = "destination", "source"
+    else:
+        own_field, cp_field = "source", "destination"
+    if own_id:
+        split[own_field + "_id"] = str(own_id)
+    elif own:
+        split[own_field + "_name"] = own
+    if ttype == "transfer" and dst_iban and resolve_cp:
+        cp_id = resolve_cp(dst_iban, cp)
+        if cp_id:
+            split[cp_field + "_id"] = str(cp_id)
+        elif cp:
+            split[cp_field + "_name"] = cp
+    elif cp:
+        split[cp_field + "_name"] = cp
+    ext = get("external_id")
+    if ext:
+        split["external_id"] = ext
+    for f in OPTIONAL_SPLIT_FIELDS:
+        v = get(f)
+        if v:
+            split[f] = v
     split = {k: v for k, v in split.items() if v is not None and v != []}
     return split, get("transaction_journal_id") or None
 
@@ -169,6 +285,9 @@ SETTINGS_KEYS = {
     "mapping_file": "mapping", "date_format": "date_format",
     "delimiter": "delimiter", "encoding": "encoding",
     "error_file": "error_file", "apply": "apply", "resume": "resume",
+    "number_format": "number_format",
+    "account_name": "account_name", "account_iban": "account_iban",
+    "account_currency": "account_currency",
 }
 
 
@@ -213,6 +332,11 @@ def main():
     ap.add_argument("--date-format", help="PHP-style date format of the date column (default Y-m-d)")
     ap.add_argument("--delimiter", help="CSV delimiter (default ,)")
     ap.add_argument("--encoding", help="CSV file encoding (default utf-8)")
+    ap.add_argument("--number-format", help="Amount number format: 'standard' (pass-through, default) "
+                                          "or 'nl' (Dutch notation +1.234,56 -> 1234.56; the sign sets the transaction type)")
+    ap.add_argument("--account-name", help="Name of the own asset account in Firefly III (created if missing)")
+    ap.add_argument("--account-iban", help="IBAN of the own asset account, used to find/create it before import")
+    ap.add_argument("--account-currency", help="Currency code for the own account when it must be created (default EUR)")
     ap.add_argument("--error-file", help="JSON file to write rejected rows to (default <csv>.errors.json)")
     ap.add_argument("--apply", action="store_true", help="Actually POST to Firefly III (default: dry-run to stderr only)")
     ap.add_argument("--resume", action="store_true", help="Skip the first N rows recorded in the state file")
@@ -240,6 +364,7 @@ def main():
     args.date_format = args.date_format or "Y-m-d"
     args.delimiter = args.delimiter or ","
     args.encoding = args.encoding or "utf-8"
+    args.number_format = args.number_format or "standard"
     py_fmt = php_date_to_python(args.date_format)
     state = State((args.error_file or args.csv_file) + ".state.json")
     err_path = args.error_file or (args.csv_file + ".errors.json")
@@ -274,23 +399,75 @@ def main():
             sys.exit(1)
         return
 
+    own_name = args.account_name or ""
+    own_id = None
+    if args.account_iban and args.account_name:
+        if ff.dry_run:
+            print("Dry-run: asset account %s (%s) would be resolved/created" % (args.account_name, args.account_iban),
+                  file=sys.stderr)
+        else:
+            own_id, name = ff.ensure_account(args.account_name, args.account_iban,
+                                             args.account_currency or "EUR")
+            own_name = name
+            print("Account OK: id=%s name=%r" % (own_id, name), file=sys.stderr)
+    # Resolver for transfer counterparties: Firefly requires both sides of a
+    # transfer to be asset accounts, so look the destination up by IBAN (then by
+    # name) among asset accounts and create one if missing. Dry-run: no lookups.
+    cp_cache = {}
+
+    def resolve_cp(iban, name):
+        iban = (iban or "").replace(" ", "")
+        key = iban or (name or "").lower()
+        if key in cp_cache:
+            return cp_cache[key]
+        acc_id = None
+        page = 1
+        while page <= 20:
+            data = ff.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
+            items = data.get("data", [])
+            for acc in items:
+                attrs = acc.get("attributes", {})
+                if attrs.get("type") != "asset":
+                    continue
+                if iban and (attrs.get("iban") or "").replace(" ", "") == iban:
+                    acc_id = acc.get("id")
+                    break
+                if not iban and name and (attrs.get("name") or "").lower() == name.lower():
+                    acc_id = acc.get("id")
+                    break
+            if acc_id or len(items) < 50:
+                break
+            page += 1
+        if not acc_id and iban:
+            res = ff.request("POST", "/api/v1/accounts", {
+                "name": name or iban,
+                "type": "asset",
+                "iban": iban,
+                "currency_code": args.account_currency or "EUR",
+                "account_role": "defaultAsset",
+            })
+            acc_id = (res.get("data") or {}).get("id")
+        cp_cache[key] = acc_id
+        return acc_id
+
+    resolver = None if ff.dry_run else resolve_cp
+
     errors = list(state.errors)
-    batch, batch_first = [], None
+    batch = []
     skipped = 0
     done = 0
     total_pushed = 0
 
     def flush():
-        nonlocal batch, batch_first, total_pushed
-        if not batch:
-            return
-        payload = {"error_if_duplicate_hash": True, "transactions": batch}
-        ok, msg = ff.push_batch(payload)
-        if ok:
-            total_pushed += len(batch)
-        else:
-            errors.append({"first_row": batch_first, "error": msg, "rows": batch})
-        batch, batch_first = [], None
+        nonlocal batch, total_pushed
+        for row_idx, split in batch:
+            payload = {"error_if_duplicate_hash": True, "transactions": [split]}
+            ok, msg = ff.push_batch(payload)
+            if ok:
+                total_pushed += 1
+            else:
+                errors.append({"row": row_idx, "error": msg, "rows": [split]})
+        batch = []
 
     with open(args.csv_file, newline="", encoding=args.encoding) as fh:
         reader = csv.reader(fh, delimiter=args.delimiter)
@@ -301,7 +478,8 @@ def main():
                 continue
             if not any(cell.strip() for cell in row):
                 continue
-            split, journal_id = build_split(row, headers, mapping, py_fmt)
+            split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
+                                             own_id, resolver)
             if not validate_date(split, py_fmt):
                 errors.append({"row": idx, "error": "bad date %r (expected %s)" % (split.get("date"), args.date_format)})
                 continue
@@ -310,9 +488,7 @@ def main():
                 continue
             if journal_id:
                 split["transaction_journal_id"] = journal_id
-            if batch_first is None:
-                batch_first = idx
-            batch.append(split)
+            batch.append((idx, split))
             done += 1
             if len(batch) >= BATCH_SIZE:
                 flush()

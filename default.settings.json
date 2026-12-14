@@ -20,6 +20,10 @@
   "date_format": "d-m-Y",
   "delimiter": ";",
   "encoding": "utf-8",
+  "number_format": "standard",
+  "account_name": null,
+  "account_iban": null,
+  "account_currency": "EUR",
   "error_file": null,
   "apply": false,
   "resume": false
