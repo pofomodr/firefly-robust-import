@@ -1,0 +1,221 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import http.server
+import socketserver
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import firefly_csv_import as fci
+
+
+class TestDateFormat(unittest.TestCase):
+    def test_php_to_python(self):
+        self.assertEqual(fci.php_date_to_python("Y-m-d"), "%Y-%m-%d")
+        self.assertEqual(fci.php_date_to_python("d-m-Y"), "%d-%m-%Y")
+        self.assertEqual(fci.php_date_to_python("d/m/Y H:i"), "%d/%m/%Y %H:%M")
+        self.assertEqual(fci.php_date_to_python(r"j\.n\.Y"), "%-d.%-m.%Y")
+
+    def test_validate_date(self):
+        split = {"date": "2024-01-15"}
+        self.assertTrue(fci.validate_date(split, "%Y-%m-%d"))
+        self.assertFalse(fci.validate_date(split, "%d-%m-%Y"))
+
+
+class TestBuildSplit(unittest.TestCase):
+    HEADERS = ["Boekdatum", "Omschrijving", "Bedrag", "Rekening", "Tegenrekening"]
+
+    def row(self, date="15-01-2024", amount="12.34", src="Checking", dst="Albert Heijn"):
+        return [date, "test desc", amount, src, dst]
+
+    def test_basic_mapping(self):
+        mapping = {"date": "Boekdatum", "description": "Omschrijving",
+                   "amount": "Bedrag", "source_account": "Rekening",
+                   "destination_account": "Tegenrekening"}
+        split, jid = fci.build_split(self.row(), self.HEADERS, mapping, "")
+        self.assertEqual(split["type"], "withdrawal")
+        self.assertEqual(split["date"], "15-01-2024")
+        self.assertEqual(split["amount"], "12.34")
+        self.assertEqual(split["description"], "test desc")
+        self.assertEqual(split["source_name"], "Checking")
+        self.assertEqual(split["destination_name"], "Albert Heijn")
+        self.assertIsNone(jid)
+
+    def test_type_and_tags(self):
+        mapping = {"date": "Boekdatum", "amount": "Bedrag", "tags": "Omschrijving"}
+        split, _ = fci.build_split(
+            ["15-01-2024", "a,b,c", "10.00", "x", "y"], self.HEADERS, mapping, "")
+        self.assertEqual(split["tags"], ["a", "b", "c"])
+        split2, _ = fci.build_split(
+            ["15-01-2024", "DEPOSIT", "10.00", "x", "y"],
+            ["date", "type", "amount", "s", "d"], {}, "")
+        self.assertEqual(split2["type"], "deposit")
+        split3, _ = fci.build_split(
+            ["15-01-2024", "bogus", "10.00", "x", "y"],
+            ["date", "type", "amount", "s", "d"], {}, "")
+        self.assertEqual(split3["type"], "withdrawal")
+
+    def test_empty_fields_dropped(self):
+        mapping = {"date": "Boekdatum", "amount": "Bedrag"}
+        split, _ = fci.build_split(self.row(dst=""), self.HEADERS, mapping, "")
+        self.assertNotIn("category_name", split)
+        self.assertNotIn("tags", split)
+
+    def test_iban_preferred(self):
+        headers = self.HEADERS + ["IBAN"]
+        mapping = {"date": "Boekdatum", "amount": "Bedrag",
+                   "source_account_iban": "IBAN"}
+        split, _ = fci.build_split(self.row() + ["NL91ABNA0417164300"],
+                                   headers, mapping, "")
+        self.assertEqual(split["source_iban"], "NL91ABNA0417164300")
+
+
+class TestState(unittest.TestCase):
+    def test_save_and_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.json")
+            st = fci.State(p)
+            st.save(120, [{"row": 3, "error": "bad date"}])
+            st2 = fci.State(p)
+            self.assertEqual(st2.done_rows, 120)
+            self.assertEqual(st2.errors[0]["error"], "bad date")
+
+
+class MockAPI(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """Records pushed batches; rejects anything over 50 splits."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            data = json.loads(self.rfile.read(n))
+            ntx = len(data["transactions"])
+            MockAPI.seen.append(ntx)
+            code = 200 if ntx <= 50 else 422
+            body = json.dumps({"data": []}).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+
+class TestEndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        MockAPI.seen = []
+        cls.srv = MockAPI(("127.0.0.1", 0), MockAPI.Handler)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def write_csv(self, d, rows=120):
+        path = os.path.join(d, "in.csv")
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            fh.write("date,description,amount,source_account\n")
+            for i in range(rows):
+                fh.write("2024-01-15,desc %d,%d.00,Checking\n" % (i, i % 90))
+        return path
+
+    def run_cli(self, csv, extra):
+        return subprocess.run(
+            [sys.executable, os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "firefly_csv_import.py"),
+             csv, "--url", "http://127.0.0.1:%d" % self.port,
+             "--token", "TEST"] + extra,
+            capture_output=True, text=True)
+
+    def test_batches_within_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=120)
+            r = self.run_cli(csv, ["--apply"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("120 rows processed", r.stdout)
+            self.assertIn("120 transactions pushed", r.stdout)
+            self.assertEqual(sum(MockAPI.seen[-3:]), 120)
+            self.assertTrue(all(n <= 50 for n in MockAPI.seen[-3:]))
+
+    def test_bad_rows_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "bad.csv")
+            with open(path, "w", newline="") as fh:
+                fh.write("date,description,amount,source_account\n"
+                         "2024-01-15,good,1.00,Checking\n"
+                         "32-13-2024,bad date,2.00,Checking\n"
+                         "2024-01-16,no amount,,Checking\n")
+            r = self.run_cli(path, ["--apply"])
+            self.assertEqual(r.returncode, 1)
+            with open(path + ".errors.json") as fh:
+                errs = json.load(fh)
+            self.assertEqual(len(errs), 2)
+            self.assertIn("bad date", errs[0]["error"])
+
+    def test_resume_skips_done_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=60)
+            before = len(MockAPI.seen)
+            r = self.run_cli(csv, ["--apply"])
+            self.assertEqual(r.returncode, 0)
+            with open(csv + ".state.json") as fh:
+                done = json.load(fh)["done_rows"]
+            self.assertEqual(done, 60)
+            r2 = self.run_cli(csv, ["--apply", "--resume"])
+            self.assertEqual(r2.returncode, 0)
+            self.assertIn("0 rows processed", r2.stdout)
+            self.assertEqual(len(MockAPI.seen) - before, 2)
+
+    def test_dry_run_pushes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=10)
+            before = len(MockAPI.seen)
+            r = self.run_cli(csv, [])
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("DRY RUN", r.stdout)
+            self.assertEqual(len(MockAPI.seen), before)
+
+    def test_rejected_batch_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv = self.write_csv(d, rows=120)
+            MockAPI.seen.append(0)  # marker, not a size
+            path = os.path.join(d, "big.csv")
+            with open(path, "w", newline="") as fh:
+                fh.write("date,description,amount\n")
+                for i in range(60):
+                    fh.write("2024-01-15,x,1.00\n")
+            bad_port = self.srv.server_address[1]
+            # force a 422: point at an endpoint that always rejects
+            class RejectAll(MockAPI.Handler):
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", 0))
+                    self.rfile.read(n)
+                    body = b'{"message":"nope"}'
+                    self.send_response(422)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+            srv2 = MockAPI(("127.0.0.1", 0), RejectAll)
+            threading.Thread(target=srv2.serve_forever, daemon=True).start()
+            r = subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__))), "firefly_csv_import.py"),
+                 path, "--url", "http://127.0.0.1:%d" % srv2.server_address[1],
+                 "--token", "TEST", "--apply"],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            with open(path + ".errors.json") as fh:
+                errs = json.load(fh)
+            self.assertIn("HTTP 422", errs[0]["error"])
+            srv2.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
