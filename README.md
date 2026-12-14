@@ -16,24 +16,24 @@ cd firefly-robust-import
 python3 firefly_csv_import.py --help
 ```
 
-## Stap 1: API-sleutel aanmaken
+## Step 1: Create an API key
 
-1. Log in op je Firefly III installatie.
-2. Ga naar **Options** (rechtsonder bij je profiel) → **OAuth** → **Personal Access Tokens**.
-   (`/profile` → tab *OAuth*; rechtstreeks: `/oauth/personal-access-tokens`.)
-3. Klik **Create New Token**, geef het een naam (bijv. "csv-import").
-4. Kopieer de token **direct** — hij wordt daarna niet meer getoond.
-5. Zet de token in een omgevingsvariabele (niet in je shell-history):
+1. Log in to your Firefly III instance.
+2. Go to **Options** (bottom right of your profile) → **OAuth** → **Personal Access Tokens**.
+   (`/profile` → *OAuth* tab; directly: `/oauth/personal-access-tokens`.)
+3. Click **Create New Token**, give it a name (e.g. "csv-import").
+4. Copy the token **immediately** — it is not shown again afterwards.
+5. Store the token in an environment variable (not in your shell history):
 
 ```bash
 read -rs FF_TOKEN
-# plak de token en druk Enter
+# paste the token and press Enter
 export FF_TOKEN
 ```
 
-## Stap 2: CSV mappen op Firefly III-velden
+## Step 2: Map CSV columns to Firefly III fields
 
-Met `--mapping` koppel je Firefly III-rollen aan de kolomkoppen van jouw CSV:
+With `--mapping` you link Firefly III roles to the column headers of your CSV:
 
 ```json
 {
@@ -53,71 +53,70 @@ Met `--mapping` koppel je Firefly III-rollen aan de kolomkoppen van jouw CSV:
 }
 ```
 
-Sla dit op als `mapping.json` (of geef het inline mee met `--mapping '...'`).
-Niet-genoemde velden worden genegeerd. Zonder `type`-kolom worden alle
-rijen als `withdrawal` geïmporteerd (`withdrawal`, `deposit` of `transfer`).
+Save this as `mapping.json` (or pass it inline with `--mapping '...'`).
+Fields that are not mentioned are ignored. Without a `type` column, all
+rows are imported as `withdrawal` (`withdrawal`, `deposit` or `transfer`).
 
-Is de datum in een ander formaat, geef dan het PHP-formaat op:
+If the date is in a different format, specify the PHP format:
 
 ```bash
 --date-format "d-m-Y"      # 15-01-2024
 --date-format "d/m/Y"      # 15/01/2024
---date-format "Y-m-d"      # 2024-01-15 (standaard)
+--date-format "Y-m-d"      # 2024-01-15 (default)
 ```
 
-## Stap 3: Eerst een dry-run
+## Step 3: Run a dry-run first
 
-Zonder `--apply` gebeurt er niets in Firefly III; er wordt alleen
-gecontroleerd of datums en bedragen kloppen. Aanraders: doe dit altijd eerst.
+Without `--apply`, nothing happens in Firefly III; only dates and amounts
+are validated. Recommended: always do this first.
 
 ```bash
 python3 firefly_csv_import.py ~/Downloads/bank.csv \
-  --url https://jouw-firefly.local \
+  --url https://your-firefly.local \
   --token "$FF_TOKEN" \
   --mapping mapping.json \
   --date-format "d-m-Y"
 ```
 
-Rijen met een ongeldige datum of zonder bedrag worden geskipt en
-beschreven in `~/Downloads/bank.csv.errors.json`. Herstel die rijen (of
-je mapping) en draai opnieuw tot de dry-run schoon is.
+Rows with an invalid date or without an amount are skipped and described
+in `~/Downloads/bank.csv.errors.json`. Fix those rows (or your mapping)
+and rerun until the dry-run is clean.
 
-## Stap 4: Echte import
+## Step 4: The real import
 
 ```bash
 python3 firefly_csv_import.py ~/Downloads/bank.csv \
-  --url https://jouw-firefly.local \
+  --url https://your-firefly.local \
   --token "$FF_TOKEN" \
   --mapping mapping.json \
   --date-format "d-m-Y" \
   --apply
 ```
 
-Voortgang verschijnt live in de terminal. Na afloop:
+Progress is shown live in the terminal. Afterwards:
 
-- `<csv>.state.json` — voortgang (na elke batch van 50 weggeschreven)
-- `<csv>.errors.json` — geweigerde batches/rijen inclusief foutmelding
+- `<csv>.state.json` — progress (written after every batch of 50)
+- `<csv>.errors.json` — rejected batches/rows including the error message
 
-### Hervatten na een onderbreking
+### Resuming after an interruption
 
 ```bash
 python3 firefly_csv_import.py ... --apply --resume
 ```
 
-Het script slaat de al verwerkte rijen over en gaat verder waar het was
-gestopt. Dubbele transacties worden door Firefly III geweigerd
-(`error_if_duplicate_hash`), dus twee keer dezelfde rij leidt niet tot
-duplicaten.
+The script skips the rows the previous run already processed and continues
+where it stopped. Duplicate transactions are rejected by Firefly III
+(`error_if_duplicate_hash`), so running the same row twice does not create
+duplicates.
 
-## Settingsfile (aanbevolen)
+## Settings file (recommended)
 
-Zet alle instellingen — inclusief de Firefly III API-key — in eenmalig in
-een JSON-bestand, zodat je niet elke keer de URL, token en mapping hoeft
-mee te geven:
+Put all settings — including the Firefly III API key — in a JSON file once,
+so you don't have to pass the URL, token and mapping every time:
 
 ```json
 {
-  "url": "https://jouw-firefly.local",
+  "url": "https://your-firefly.local",
   "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIs...",
   "mapping": {
     "date": "Boekdatum",
@@ -133,71 +132,71 @@ mee te geven:
 }
 ```
 
-Kopieer het meegeleverde voorbeeldbestand als startpunt:
+Copy the included example file as a starting point:
 
 ```bash
 cp default.settings.json settings.json
 chmod 600 settings.json
 ```
 
-Pas `url`, `token` en de kolomkoppen uit jouw CSV aan. Sla het op als
-`settings.json` **naast je CSV-bestand** — dan wordt het
-automatisch gevonden — of geef het expliciet mee:
+Adjust `url`, `token` and the column headers of your CSV. Save it as
+`settings.json` **next to your CSV file** — it will then be found
+automatically — or pass it explicitly:
 
 ```bash
 python3 firefly_csv_import.py bank.csv --settings settings.json
 ```
 
-Commandline-argumenten gaan vóór de settingsfile: met
-`--settings settings.json --apply` forceer je bijvoorbeeld een echte
-import terwijl de file `false` zegt.
+Command-line arguments take precedence over the settings file: with
+`--settings settings.json --apply` you can force a real import even if the
+file says `false`.
 
-De `mapping` in de settingsfile mag drie vormen hebben:
+The `mapping` in the settings file may take three forms:
 
 ```json
 "mapping": { "date": "Boekdatum" }                                  // 1. direct object
-"mapping": "{ \"date\": \"Boekdatum\" }"                             // 2. inline JSON-tekst
-"mapping": "/pad/naar/mapping.json"                                 // 3. pad naar een JSON-bestand
+"mapping": "{ \"date\": \"Boekdatum\" }"                             // 2. inline JSON text
+"mapping": "/path/to/mapping.json"                                  // 3. path to a JSON file
 ```
 
-Bij een pad wordt het bestand ingelezen; bij inline JSON direct gebruikt.
-Ook `--mapping` op de commandline ondersteunt deze drie vormen.
+For a path, the file is read; for inline JSON it is used directly.
+`--mapping` on the command line supports these same three forms.
 
-> **Let op:** de API-key staat in dit bestand. Zet `settings.json` dus
-> nooit in een publieke map of git-repository, en beperk de
-> bestandsrechten (bijv. `chmod 600 settings.json`).
+> **Note:** the API key is stored in this file. Never put `settings.json`
+> in a public folder or a git repository, and restrict the file
+> permissions (e.g. `chmod 600 settings.json`).
 
-## Alle commandline opties
+## All command-line options
 
-| Optie | Default | Betekenis |
+| Option | Default | Meaning |
 |---|---|---|
-| `csv_file` | — | Positie-argument: pad naar het CSV-bestand |
-| `--settings` | auto | JSON-settingsfile met alle opties hieronder (auto: `settings.json` naast de CSV). CLI-argumenten hebben voorrang |
-| `--url` | — | Basis-URL van Firefly III, bijv. `https://firefly.local` |
-| `--token` | — | Persoonlijke API-token (Options → OAuth → Personal Access Tokens) |
-| `--mapping` | — | Kolommapping: inline JSON (`'{"date":"Boekdatum"}'`) of pad naar JSON-bestand |
-| `--date-format` | `Y-m-d` | PHP-datumformaat van de datumkolom, bijv. `d-m-Y` of `d/m/Y` |
-| `--delimiter` | `,` | Scheidingsteken van het CSV-bestand |
-| `--encoding` | `utf-8` | Tekencodering van het CSV-bestand, bijv. `iso-8859-1` |
-| `--error-file` | `<csv>.errors.json` | Pad waar geweigerde rijen/batches heen worden geschreven |
-| `--apply` | uit | Voer de echte import uit; zonder deze vlag is het een dry-run |
-| `--resume` | uit | Sla de rijen over die de vorige run al verwerkte (state-file) |
-| `--retry-errors` | uit | Stuur alleen de mislukte batches uit het errors-bestand opnieuw en werk het bij |
-| `--help` | — | Toon alle opties in de terminal |
+| `csv_file` | — | Positional argument: path to the CSV file |
+| `--settings` | auto | JSON settings file with all options below (auto: `settings.json` next to the CSV). CLI arguments take precedence |
+| `--url` | — | Base URL of Firefly III, e.g. `https://firefly.local` |
+| `--token` | — | Personal API token (Options → OAuth → Personal Access Tokens) |
+| `--mapping` | — | Column mapping: inline JSON (`'{\"date\":\"Boekdatum\"}'`) or path to a JSON file |
+| `--date-format` | `Y-m-d` | PHP date format of the date column, e.g. `d-m-Y` or `d/m/Y` |
+| `--delimiter` | `,` | Field separator of the CSV file |
+| `--encoding` | `utf-8` | Character encoding of the CSV file, e.g. `iso-8859-1` |
+| `--error-file` | `<csv>.errors.json` | Path where rejected rows/batches are written |
+| `--apply` | off | Perform the real import; without this flag it is a dry-run |
+| `--resume` | off | Skip the rows the previous run already processed (state file) |
+| `--retry-errors` | off | Re-push only the failed batches from the errors file and update it |
+| `--help` | — | Show all options in the terminal |
 
-Instellingen die in de settingsfile een andere naam hebben: `mapping`
-mag een object zijn (in plaats van een pad), en `date_format`,
-`error_file` heten daar met underscores (`--date-format` ↔ `"date_format"`).
+Settings that have a different name in the settings file: `mapping`
+may be an object (instead of a path), and `date_format`,
+`error_file` use underscores there (`--date-format` ↔ `"date_format"`).
 
-## Tips bij problemen
+## Troubleshooting
 
-- **HTTP 500/502 tussendoor**: het script probeert zelf 5x opnieuw met
-  toenemende wachttijd; onderbreek je het alsnog (Ctrl-C), dan gaat het
-  daarna met `--resume` verder.
-- **Veel rijen met "bad date"**: je `--date-format` klopt niet met de
-  kolom; check de eerste fout in het errors-bestand.
-- **Grote bestanden**: de CSV wordt streamed; het geheugengebruik blijft
-  laag, ook bij bestanden van honderden MB's.
+- **HTTP 500/502 in between**: the script retries 5 times itself with
+  increasing wait time; if you still interrupt it (Ctrl-C), it continues
+  afterwards with `--resume`.
+- **Many rows with "bad date"**: your `--date-format` does not match the
+  column; check the first error in the errors file.
+- **Large files**: the CSV is streamed; memory usage stays low, even for
+  files of hundreds of MBs.
 
 ## Tests
 
@@ -205,5 +204,5 @@ mag een object zijn (in plaats van een pad), en `date_format`,
 python3 -m unittest discover -s tests -v
 ```
 
-Er draait automatisch een GitHub Actions-workflow (`.github/workflows/tests.yml`)
-bij elke push en pull request.
+A GitHub Actions workflow (`.github/workflows/tests.yml`) runs
+automatically on every push and pull request.
