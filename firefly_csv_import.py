@@ -599,6 +599,8 @@ def main():
             ok, msg = ff.push_batch(payload)
             if ok:
                 total_pushed += len(chunk)
+                print("\ruploaded %d/%d rows (%.0f%%)   " % (total_pushed, done, 100.0 * total_pushed / max(done, 1)),
+                      end="", file=sys.stderr)
                 continue
             # chunk rejected as a whole: retry row by row to find the offenders
             for row_idx, split in chunk:
