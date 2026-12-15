@@ -580,46 +580,47 @@ def main():
     resolver = None if ff.dry_run else resolve_cp
 
     errors = list(state.errors)
-    batch = []
+    buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
     skipped = 0
     done = 0
     total_pushed = 0
 
     POST_CHUNK = 20  # server-side limiet: bij 50 tx per POST loopt PHP in max_execution_time
 
-    def flush():
-        nonlocal batch, total_pushed
+    def post_chunk(chunk):
+        nonlocal total_pushed
         # one HTTP call per chunk instead of per row; group_title is verplicht
         # door Firefly bij meer dan 1 transactie per POST, en alle transacties
-        # in een POST moeten hetzelfde type hebben -> chunk per type-groep
-        i = 0
-        while i < len(batch):
-            ttype = batch[i][1].get("type")
-            j = i
-            while j < len(batch) and batch[j][1].get("type") == ttype and j - i < POST_CHUNK:
-                j += 1
-            chunk = batch[i:j]
-            i = j
-            payload = {"error_if_duplicate_hash": True,
-                       "group_title": "csv-import-row-%d" % chunk[0][0],
-                       "transactions": [split for _, split in chunk]}
-            ok, msg = ff.push_batch(payload)
+        # in een POST moeten hetzelfde type hebben ( handled by per-type buffers)
+        payload = {"error_if_duplicate_hash": True,
+                   "group_title": "csv-import-row-%d" % chunk[0][0],
+                   "transactions": [split for _, split in chunk]}
+        ok, msg = ff.push_batch(payload)
+        if ok:
+            total_pushed += len(chunk)
+            print("\ruploaded %d/%d rows (%.0f%%)   " % (total_pushed, done, 100.0 * total_pushed / max(done, 1)),
+                  end="", file=sys.stderr)
+            return
+        # chunk rejected as a whole: retry row by row to find the offenders
+        for row_idx, split in chunk:
+            ok, msg = ff.push_batch({"error_if_duplicate_hash": True, "transactions": [split]})
             if ok:
-                total_pushed += len(chunk)
-                print("\ruploaded %d/%d rows (%.0f%%)   " % (total_pushed, done, 100.0 * total_pushed / max(done, 1)),
-                      end="", file=sys.stderr)
-                continue
-            # chunk rejected as a whole: retry row by row to find the offenders
-            for row_idx, split in chunk:
-                ok, msg = ff.push_batch({"error_if_duplicate_hash": True, "transactions": [split]})
-                if ok:
-                    total_pushed += 1
-                elif msg.startswith("HTTP 422"):
-                    # 422 = duplicate/validatiefout: niet in error.json, wel melden
-                    print("row %d skipped (HTTP 422): %s" % (row_idx, msg[:200]), file=sys.stderr)
-                else:
-                    errors.append({"row": row_idx, "error": msg, "rows": [split]})
-        batch = []
+                total_pushed += 1
+            elif msg.startswith("HTTP 422"):
+                # 422 = duplicate/validatiefout: niet in error.json, wel melden
+                print("row %d skipped (HTTP 422): %s" % (row_idx, msg[:200]), file=sys.stderr)
+            else:
+                errors.append({"row": row_idx, "error": msg, "rows": [split]})
+
+    def flush(all=False):
+        # post per type in chunks of POST_CHUNK; all=True also posts partial chunks
+        for ttype in list(buffers):
+            buf = buffers[ttype]
+            while len(buf) >= POST_CHUNK or (all and buf):
+                take = min(POST_CHUNK, len(buf))
+                chunk = buf[:take]
+                del buf[:take]
+                post_chunk(chunk)
 
     try:
         with open(args.csv_file, newline="", encoding=args.encoding) as fh:
@@ -648,9 +649,9 @@ def main():
                     cat = evaluate_rules(rules, split, own_name)
                     if cat:
                         split["category_name"] = cat
-                batch.append((idx, split))
+                buffers.setdefault(split.get("type"), []).append((idx, split))
                 done += 1
-                if len(batch) >= BATCH_SIZE:
+                if len(buffers[split.get("type")]) >= POST_CHUNK or done % BATCH_SIZE == 0:
                     flush()
                     state.save(done, errors)
                     seen = done + skipped
@@ -659,7 +660,7 @@ def main():
                     eta = int((total_rows - seen) / rate) if rate > 0 else 0
                     print("\r%d/%d rows (%.0f%%) - %.1f rows/s - ETA %dm%02ds   "
                           % (seen, total_rows, pct, rate, eta // 60, eta % 60), end="", file=sys.stderr)
-        flush()
+        flush(all=True)
         state.save(done, errors)
     finally:
         if reactivate is not None:
