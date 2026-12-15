@@ -461,16 +461,27 @@ def main():
                     except Exception:
                         time.sleep(1 + i)
                 return False
+            from concurrent.futures import as_completed
             t0 = time.time()
+            label = "aan" if active else "uit"
+            n = len(active_ids)
+            done_n = 0
             with ThreadPoolExecutor(max_workers=8) as ex:
-                results = list(ex.map(one, active_ids))
+                futs = [ex.submit(one, rid) for rid in active_ids]
+                results = []
+                for f in as_completed(futs):
+                    results.append(f.result())
+                    done_n += 1
+                    if done_n % 25 == 0 or done_n == n:
+                        print("\rFast mode: rules %szetten %d/%d..." % (label, done_n, n),
+                              end="", file=sys.stderr)
+            print(file=sys.stderr)
             failed = results.count(False)
             if failed:
-                print("Fast mode: WAARSCHUWING: %d rules niet %s"
-                      % (failed, "gereactiveerd" if active else "gedeactiveerd"), file=sys.stderr)
-            print("Fast mode: %d rules %s in %.0fs"
-                  % (len(active_ids), "gereactiveerd" if active else "gedeactiveerd", time.time() - t0),
-                  file=sys.stderr)
+                print("Fast mode: WAARSCHUWING: %d rules niet %sgezet"
+                      % (failed, label), file=sys.stderr)
+            print("Fast mode: %d rules %sgezet in %.0fs"
+                  % (n, label, time.time() - t0), file=sys.stderr)
 
         _toggle(False)
 
@@ -593,6 +604,9 @@ def main():
 
     try:
         with open(args.csv_file, newline="", encoding=args.encoding) as fh:
+            total_rows = sum(1 for _ in fh) - 1  # minus header
+        t_start = time.time()
+        with open(args.csv_file, newline="", encoding=args.encoding) as fh:
             reader = csv.reader(fh, delimiter=args.delimiter)
             headers = next(reader)
             for idx, row in enumerate(reader, start=2):
@@ -620,7 +634,12 @@ def main():
                 if len(batch) >= BATCH_SIZE:
                     flush()
                     state.save(done, errors)
-                    print("\r%d rows processed..." % done, end="", file=sys.stderr)
+                    seen = done + skipped
+                    pct = (100.0 * seen / total_rows) if total_rows else 100.0
+                    rate = seen / max(time.time() - t_start, 0.001)
+                    eta = int((total_rows - seen) / rate) if rate > 0 else 0
+                    print("\r%d/%d rows (%.0f%%) - %.1f rows/s - ETA %dm%02ds   "
+                          % (seen, total_rows, pct, rate, eta // 60, eta % 60), end="", file=sys.stderr)
         flush()
         state.save(done, errors)
     finally:
