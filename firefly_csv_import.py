@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Chunked CSV importer for Firefly III.
 
-Reads a (very large) CSV file as a stream and pushes each row to the
-Firefly III API as its own transaction (the API treats the "transactions"
-array of one call as a single transaction, whose splits must all share the
-same type — so one POST per row). Rows are buffered in batches of at most
-50 for progress reporting and state saving. Progress is saved to a state
-file, so an interrupted run resumes where it stopped.
+Reads a (very large) CSV file as a stream and pushes the rows to the
+Firefly III API in chunked POSTs (up to 20 transactions per call; Firefly
+requires a group_title for multi-transaction calls). Rows are buffered in
+batches of at most 50 for progress reporting and state saving. Progress is
+saved to a state file, so an interrupted run resumes where it stopped.
+With --fast (and --apply) all rules are deactivated during the import and
+categories are set client-side, which is much faster because the server-side
+rule engine costs several seconds per transaction.
 
 Requires: Python 3.8+ (stdlib only, requests not needed: urllib is used).
 
@@ -26,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 
-BATCH_SIZE = 50          # rows buffered between state saves / progress prints (one POST per row)
+BATCH_SIZE = 50          # rows buffered between state saves / progress prints
 RETRY_MAX = 5
 RETRY_WAIT = 2           # seconds, doubles each retry
 API_PATH = "/api/v1/transactions"
@@ -257,6 +259,73 @@ def validate_date(split, py_fmt):
         return False
 
 
+# ------------------------------------------------------- client-side rules
+
+def list_rules(ff):
+    rules = []
+    page = 1
+    while True:
+        data = ff.request("GET", "/api/v1/rules?limit=50&page=%d" % page)
+        rules.extend(data.get("data", []))
+        if len(data.get("data", [])) < 50:
+            break
+        page += 1
+    return rules
+
+
+def set_rule_active(ff, rule_id, active):
+    ff.request("PUT", "/api/v1/rules/%s" % rule_id, {"active": active})
+
+
+def _trig_matches(trig, view):
+    t = trig.get("type")
+    v = (trig.get("value") or "").lower()
+    if t == "description_contains":
+        return v in (view.get("description") or "").lower()
+    if t == "source_account_contains":
+        return v in (view.get("source_name") or "").lower()
+    if t == "destination_account_contains":
+        return v in (view.get("destination_name") or "").lower()
+    if t in ("amount_more", "amount_less"):
+        try:
+            amount = abs(float(view.get("amount") or 0))
+            bound = float(v)
+        except ValueError:
+            return False
+        return amount > bound if t == "amount_more" else amount < bound
+    return False
+
+
+def evaluate_rules(rules, split, own_name=""):
+    """Client-side approximation of the Firefly rule engine, used by --fast:
+    rules run in ascending order; a rule fires when its triggers match (AND when
+    strict, OR otherwise) and no prohibited trigger matches; actions of later
+    rules override earlier ones."""
+    src = split.get("source_name") or (own_name if split.get("source_id") else "")
+    dst = split.get("destination_name") or (own_name if split.get("destination_id") else "")
+    view = {"description": split.get("description") or "",
+            "source_name": src, "destination_name": dst,
+            "amount": split.get("amount") or "0"}
+    category = None
+    for r in sorted(rules, key=lambda r: r["attributes"].get("order") or 0):
+        a = r["attributes"]
+        if not a.get("active"):
+            continue
+        trigs = a.get("triggers") or []
+        if not trigs:
+            continue
+        must = [t for t in trigs if not t.get("prohibited")]
+        forb = [t for t in trigs if t.get("prohibited")]
+        if any(_trig_matches(t, view) for t in forb):
+            continue
+        hits = [_trig_matches(t, view) for t in must]
+        if hits and (all(hits) if a.get("strict") else any(hits)):
+            for act in a.get("actions") or []:
+                if act.get("type") == "set_category":
+                    category = act.get("value")
+    return category
+
+
 # ---------------------------------------------------------------- state file
 
 class State:
@@ -339,6 +408,10 @@ def main():
     ap.add_argument("--account-currency", help="Currency code for the own account when it must be created (default EUR)")
     ap.add_argument("--error-file", help="JSON file to write rejected rows to (default <csv>.errors.json)")
     ap.add_argument("--apply", action="store_true", help="Actually POST to Firefly III (default: dry-run to stderr only)")
+    ap.add_argument("--fast", action="store_true",
+                    help="With --apply: deactivate all rules during the import and set categories "
+                         "client-side instead (the rule engine costs ~10s per transaction server-side); "
+                         "rules are reactivated afterwards")
     ap.add_argument("--resume", action="store_true", help="Skip the first N rows recorded in the state file")
     ap.add_argument("--retry-errors", action="store_true",
                     help="Re-push only the failed batches from the errors file, then update it")
@@ -370,6 +443,39 @@ def main():
     err_path = args.error_file or (args.csv_file + ".errors.json")
 
     ff = Firefly(args.url, args.token, dry_run=not args.apply)
+
+    rules = None
+    reactivate = None
+    if args.fast and args.apply:
+        from concurrent.futures import ThreadPoolExecutor
+        rules = list_rules(ff)
+        active_ids = [r["id"] for r in rules if r["attributes"].get("active")]
+
+        # Firefly heeft geen bulk-endpoint voor rules: PUT per regel, maar parallel
+        def _toggle(active):
+            def one(rid, tries=3):
+                for i in range(tries):
+                    try:
+                        set_rule_active(ff, rid, active)
+                        return True
+                    except Exception:
+                        time.sleep(1 + i)
+                return False
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(one, active_ids))
+            failed = results.count(False)
+            if failed:
+                print("Fast mode: WAARSCHUWING: %d rules niet %s"
+                      % (failed, "gereactiveerd" if active else "gedeactiveerd"), file=sys.stderr)
+            print("Fast mode: %d rules %s in %.0fs"
+                  % (len(active_ids), "gereactiveerd" if active else "gedeactiveerd", time.time() - t0),
+                  file=sys.stderr)
+
+        _toggle(False)
+
+        def reactivate():
+            _toggle(True)
 
     if args.retry_errors:
         if not os.path.exists(err_path):
@@ -458,44 +564,68 @@ def main():
     done = 0
     total_pushed = 0
 
+    POST_CHUNK = 20  # server-side limiet: bij 50 tx per POST loopt PHP in max_execution_time
+
     def flush():
         nonlocal batch, total_pushed
-        for row_idx, split in batch:
-            payload = {"error_if_duplicate_hash": True, "transactions": [split]}
+        # one HTTP call per chunk of POST_CHUNK transactions instead of per row;
+        # group_title is verplicht door Firefly bij meer dan 1 transactie per POST
+        for i in range(0, len(batch), POST_CHUNK):
+            chunk = batch[i:i + POST_CHUNK]
+            payload = {"error_if_duplicate_hash": True,
+                       "group_title": "csv-import-row-%d" % chunk[0][0],
+                       "transactions": [split for _, split in chunk]}
             ok, msg = ff.push_batch(payload)
             if ok:
-                total_pushed += 1
-            else:
-                errors.append({"row": row_idx, "error": msg, "rows": [split]})
+                total_pushed += len(chunk)
+                continue
+            # chunk rejected as a whole: retry row by row to find the offenders
+            for row_idx, split in chunk:
+                ok, msg = ff.push_batch({"error_if_duplicate_hash": True, "transactions": [split]})
+                if ok:
+                    total_pushed += 1
+                elif msg.startswith("HTTP 422"):
+                    # 422 = duplicate/validatiefout: niet in error.json, wel melden
+                    print("row %d skipped (HTTP 422): %s" % (row_idx, msg[:200]), file=sys.stderr)
+                else:
+                    errors.append({"row": row_idx, "error": msg, "rows": [split]})
         batch = []
 
-    with open(args.csv_file, newline="", encoding=args.encoding) as fh:
-        reader = csv.reader(fh, delimiter=args.delimiter)
-        headers = next(reader)
-        for idx, row in enumerate(reader, start=2):
-            if args.resume and skipped < state.done_rows:
-                skipped += 1
-                continue
-            if not any(cell.strip() for cell in row):
-                continue
-            split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
-                                             own_id, resolver)
-            if not validate_date(split, py_fmt):
-                errors.append({"row": idx, "error": "bad date %r (expected %s)" % (split.get("date"), args.date_format)})
-                continue
-            if not split.get("amount"):
-                errors.append({"row": idx, "error": "missing amount"})
-                continue
-            if journal_id:
-                split["transaction_journal_id"] = journal_id
-            batch.append((idx, split))
-            done += 1
-            if len(batch) >= BATCH_SIZE:
-                flush()
-                state.save(done, errors)
-                print("\r%d rows processed..." % done, end="", file=sys.stderr)
-    flush()
-    state.save(done, errors)
+    try:
+        with open(args.csv_file, newline="", encoding=args.encoding) as fh:
+            reader = csv.reader(fh, delimiter=args.delimiter)
+            headers = next(reader)
+            for idx, row in enumerate(reader, start=2):
+                if args.resume and skipped < state.done_rows:
+                    skipped += 1
+                    continue
+                if not any(cell.strip() for cell in row):
+                    continue
+                split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
+                                                 own_id, resolver)
+                if not validate_date(split, py_fmt):
+                    errors.append({"row": idx, "error": "bad date %r (expected %s)" % (split.get("date"), args.date_format)})
+                    continue
+                if not split.get("amount"):
+                    errors.append({"row": idx, "error": "missing amount"})
+                    continue
+                if journal_id:
+                    split["transaction_journal_id"] = journal_id
+                if rules is not None:
+                    cat = evaluate_rules(rules, split, own_name)
+                    if cat:
+                        split["category_name"] = cat
+                batch.append((idx, split))
+                done += 1
+                if len(batch) >= BATCH_SIZE:
+                    flush()
+                    state.save(done, errors)
+                    print("\r%d rows processed..." % done, end="", file=sys.stderr)
+        flush()
+        state.save(done, errors)
+    finally:
+        if reactivate is not None:
+            reactivate()
     print(file=sys.stderr)
 
     err_file = args.error_file or (args.csv_file + ".errors.json")
