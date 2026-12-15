@@ -477,11 +477,21 @@ def main():
                               end="", file=sys.stderr)
             print(file=sys.stderr)
             failed = results.count(False)
-            if failed:
-                print("Fast mode: WAARSCHUWING: %d rules niet %sgezet"
-                      % (failed, label), file=sys.stderr)
+            if failed and not active:
+                print("Fast mode: WAARSCHUWING: %d rules niet uitgezet" % failed, file=sys.stderr)
             print("Fast mode: %d rules %sgezet in %.0fs"
                   % (n, label, time.time() - t0), file=sys.stderr)
+            if active:
+                # verificatie: herlaad de rules en controleer welke echt actief zijn
+                check = {r["id"]: bool(r["attributes"].get("active")) for r in list_rules(ff)}
+                still_off = [rid for rid in active_ids if not check.get(rid)]
+                if still_off:
+                    print("Fast mode: WAARSCHUWING: %d rules NIET hersteld (%s) - "
+                          "reactiveer ze handmatig in Firefly III"
+                          % (len(still_off), ", ".join(str(r) for r in still_off[:10])),
+                          file=sys.stderr)
+                else:
+                    print("Fast mode: OK - alle %d rules zijn weer actief" % n, file=sys.stderr)
 
         _toggle(False)
 
