@@ -589,10 +589,17 @@ def main():
 
     def flush():
         nonlocal batch, total_pushed
-        # one HTTP call per chunk of POST_CHUNK transactions instead of per row;
-        # group_title is verplicht door Firefly bij meer dan 1 transactie per POST
-        for i in range(0, len(batch), POST_CHUNK):
-            chunk = batch[i:i + POST_CHUNK]
+        # one HTTP call per chunk instead of per row; group_title is verplicht
+        # door Firefly bij meer dan 1 transactie per POST, en alle transacties
+        # in een POST moeten hetzelfde type hebben -> chunk per type-groep
+        i = 0
+        while i < len(batch):
+            ttype = batch[i][1].get("type")
+            j = i
+            while j < len(batch) and batch[j][1].get("type") == ttype and j - i < POST_CHUNK:
+                j += 1
+            chunk = batch[i:j]
+            i = j
             payload = {"error_if_duplicate_hash": True,
                        "group_title": "csv-import-row-%d" % chunk[0][0],
                        "transactions": [split for _, split in chunk]}
