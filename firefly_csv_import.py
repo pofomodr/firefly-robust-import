@@ -92,8 +92,8 @@ class Firefly:
         page = 1
         asset_by_iban = asset_by_name = None
         other_with_iban = None
-        while page <= 20:
-            data = self.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
+        while page <= 50:
+            data = self.request("GET", "/api/v1/accounts?type=asset&limit=50&page=%d" % page)
             for acc in data.get("data", []):
                 attrs = acc.get("attributes", {})
                 acc_iban = (attrs.get("iban") or "").replace(" ", "")
@@ -556,8 +556,8 @@ def main():
                 return cp_cache[key]
             acc_id = None
             page = 1
-            while page <= 20:
-                data = ff.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
+            while page <= 50:
+                data = ff.request("GET", "/api/v1/accounts?type=asset&limit=50&page=%d" % page)
                 items = data.get("data", [])
                 for acc in items:
                     attrs = acc.get("attributes", {})
