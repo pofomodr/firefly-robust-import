@@ -182,7 +182,7 @@ The `mapping` in the settings file may take three forms:
 
 ```json
 "mapping": { "date": "Date" }                                  // 1. direct object
-"mapping": "{ \"date\": \"Boekdatum\" }"                             // 2. inline JSON text
+"mapping": "{ \"date\": \"Date\" }"                             // 2. inline JSON text
 "mapping": "/path/to/mapping.json"                                  // 3. path to a JSON file
 ```
 
@@ -201,7 +201,7 @@ For a path, the file is read; for inline JSON it is used directly.
 | `--settings` | auto | JSON settings file with all options below (auto: `settings.json` next to the CSV). CLI arguments take precedence |
 | `--url` | — | Base URL of Firefly III, e.g. `https://firefly.local` |
 | `--token` | — | Personal API token (Options → OAuth → Personal Access Tokens) |
-| `--mapping` | — | Column mapping: inline JSON (`'{\"date\":\"Boekdatum\"}'`) or path to a JSON file |
+| `--mapping` | — | Column mapping: inline JSON (`'{\"date\":\"Date\"}'`) or path to a JSON file |
 | `--date-format` | `Y-m-d` | PHP date format of the date column, e.g. `d-m-Y` or `d/m/Y` |
 | `--delimiter` | `,` | Field separator of the CSV file |
 | `--encoding` | `utf-8` | Character encoding of the CSV file, e.g. `iso-8859-1` |
