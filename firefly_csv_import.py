@@ -566,14 +566,19 @@ def main():
                 break
             page += 1
         if not acc_id and iban:
-            res = ff.request("POST", "/api/v1/accounts", {
-                "name": name or iban,
-                "type": "asset",
-                "iban": iban,
-                "currency_code": args.account_currency or "EUR",
-                "account_role": "defaultAsset",
-            })
-            acc_id = (res.get("data") or {}).get("id")
+            try:
+                res = ff.request("POST", "/api/v1/accounts", {
+                    "name": name or iban,
+                    "type": "asset",
+                    "iban": iban,
+                    "currency_code": args.account_currency or "EUR",
+                    "account_role": "defaultAsset",
+                })
+                acc_id = (res.get("data") or {}).get("id")
+            except urllib.error.HTTPError as e:
+                print("Warning: kon tegenrekening %r (%s) niet aanmaken: HTTP %d %s"
+                      % (name, iban, e.code, e.read()[:200]), file=sys.stderr)
+                acc_id = None
         cp_cache[key] = acc_id
         return acc_id
 
@@ -635,8 +640,13 @@ def main():
                     continue
                 if not any(cell.strip() for cell in row):
                     continue
-                split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
-                                                 own_id, resolver)
+                try:
+                    split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
+                                                     own_id, resolver)
+                except Exception as e:
+                    # one bad row must not kill the whole import
+                    errors.append({"row": idx, "error": "build_split failed: %s" % e})
+                    continue
                 if not validate_date(split, py_fmt):
                     errors.append({"row": idx, "error": "bad date %r (expected %s)" % (split.get("date"), args.date_format)})
                     continue
