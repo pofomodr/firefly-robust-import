@@ -41,18 +41,18 @@ With `--mapping` you link Firefly III roles to the column headers of your CSV:
 
 ```json
 {
-  "date": "Boekdatum",
-  "description": "Omschrijving",
-  "amount": "Bedrag",
-  "source_account": "Rekening",
-  "destination_account": "Tegenrekening",
+  "date": "Date",
+  "description": "Description",
+  "amount": "Amount",
+  "source_account": "Account",
+  "destination_account": "Counterparty",
   "source_account_iban": "IBAN",
-  "currency_code": "Munt",
-  "category_name": "Categorie",
+  "currency_code": "Currency",
+  "category_name": "Category",
   "tags": "Tag",
-  "notes": "Notitie",
+  "notes": "Notes",
   "budget_name": "Budget",
-  "bill_name": "Contract",
+  "bill_name": "Bill",
   "type": "Type"
 }
 ```
@@ -146,11 +146,11 @@ so you don't have to pass the URL, token and mapping every time:
   "url": "https://your-firefly.local",
   "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiIs...",
   "mapping": {
-    "date": "Boekdatum",
-    "description": "Omschrijving",
-    "amount": "Bedrag",
-    "source_account": "Rekening",
-    "destination_account": "Tegenrekening"
+    "date": "Date",
+    "description": "Description",
+    "amount": "Amount",
+    "source_account": "Account",
+    "destination_account": "Counterparty"
   },
   "date_format": "d-m-Y",
   "delimiter": ";",
@@ -181,7 +181,7 @@ file says `false`.
 The `mapping` in the settings file may take three forms:
 
 ```json
-"mapping": { "date": "Boekdatum" }                                  // 1. direct object
+"mapping": { "date": "Date" }                                  // 1. direct object
 "mapping": "{ \"date\": \"Boekdatum\" }"                             // 2. inline JSON text
 "mapping": "/path/to/mapping.json"                                  // 3. path to a JSON file
 ```
@@ -226,7 +226,7 @@ may be an object (instead of a path), and `date_format`,
   written to the errors file. After deleting transactions in Firefly III,
   purge them first (Profile → Purge), otherwise re-importing is rejected as
   duplicates because soft-deleted transactions keep their hash.
-- **"Deze rekeningnaam is al in gebruik" when creating the own account**: the
+- **"This account name is already in use" when creating the own account**: the
   name/IBAN is still held by a soft-deleted account; purge it in Firefly III.
   (The account lookup itself uses `?type=asset`, so thousands of auto-created
   counterparty accounts do not hide the asset accounts.)
