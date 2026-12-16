@@ -4,7 +4,11 @@ Robust import routine for FireFly iii. No timeouts anymore
 Import large CSV files into [Firefly III](https://github.com/firefly-iii/firefly-iii/)
 without the timeouts that break the built-in importer on big files.
 The script runs from the command line, streams the CSV, and pushes it to the
-Firefly III API in batches of at most 50 transactions per HTTP call.
+Firefly III API in chunked HTTP calls of at most 20 transactions each.
+Because Firefly III requires all transactions in one call to share the same
+type (they are stored as one group, which is why each call also carries a
+`group_title`), rows are buffered per transaction type and a full chunk is
+posted as soon as a type buffer fills up.
 
 ## Installation
 
@@ -93,10 +97,33 @@ python3 firefly_csv_import.py ~/Downloads/bank.csv \
   --apply
 ```
 
-Progress is shown live in the terminal. Afterwards:
+Progress is shown live in the terminal (rows read with percentage/ETA, and
+rows uploaded per posted chunk). Afterwards:
 
-- `<csv>.state.json` — progress (written after every batch of 50)
-- `<csv>.errors.json` — rejected batches/rows including the error message
+- `<csv>.state.json` — progress (written after every batch of 50 rows)
+- `<csv>.errors.json` — rejected rows including the error message.
+  HTTP 422 responses (duplicates and validation errors) are **not** written
+  here; they are only reported on stderr, because they are not retryable.
+
+### Fast mode (`--fast`)
+
+The server-side rule engine costs several seconds per transaction. With
+`--fast` (combined with `--apply`) the script therefore:
+
+1. deactivates all rules in parallel (Firefly III has no bulk endpoint for
+   this; ~30s for 300 rules instead of minutes sequentially),
+2. applies the rules **client-side** to every row (the rules are fetched live
+   from the API, so they remain the single source of truth) and sets the
+   resulting category on the transaction before posting,
+3. reactivates all rules afterwards and verifies that all of them are active
+   again (a warning with the affected rule IDs is printed otherwise).
+
+```bash
+python3 firefly_csv_import.py bank.csv --settings settings.json --apply --fast
+```
+
+Without `--fast` the rules stay active and Firefly III applies them
+server-side (slower, but the reference behavior).
 
 ### Resuming after an interruption
 
@@ -180,6 +207,7 @@ For a path, the file is read; for inline JSON it is used directly.
 | `--encoding` | `utf-8` | Character encoding of the CSV file, e.g. `iso-8859-1` |
 | `--error-file` | `<csv>.errors.json` | Path where rejected rows/batches are written |
 | `--apply` | off | Perform the real import; without this flag it is a dry-run |
+| `--fast` | off | With `--apply`: deactivate rules during the import and set categories client-side (much faster), reactivate + verify rules afterwards |
 | `--resume` | off | Skip the rows the previous run already processed (state file) |
 | `--retry-errors` | off | Re-push only the failed batches from the errors file and update it |
 | `--help` | — | Show all options in the terminal |
@@ -193,10 +221,24 @@ may be an object (instead of a path), and `date_format`,
 - **HTTP 500/502 in between**: the script retries 5 times itself with
   increasing wait time; if you still interrupt it (Ctrl-C), it continues
   afterwards with `--resume`.
+- **HTTP 422 rows**: duplicates (`error_if_duplicate_hash`) and validation
+  errors are skipped with a message on stderr and are deliberately not
+  written to the errors file. After deleting transactions in Firefly III,
+  purge them first (Profile → Purge), otherwise re-importing is rejected as
+  duplicates because soft-deleted transactions keep their hash.
+- **"Deze rekeningnaam is al in gebruik" when creating the own account**: the
+  name/IBAN is still held by a soft-deleted account; purge it in Firefly III.
+  (The account lookup itself uses `?type=asset`, so thousands of auto-created
+  counterparty accounts do not hide the asset accounts.)
+- **HTTP 500 "Maximum execution time" on large chunks**: the server limits
+  processing time per POST; the script therefore posts at most 20 transactions
+  per call. Do not raise this chunk size.
 - **Many rows with "bad date"**: your `--date-format` does not match the
   column; check the first error in the errors file.
 - **Large files**: the CSV is streamed; memory usage stays low, even for
   files of hundreds of MBs.
+- **Slow import (~10s per transaction)**: that is the server-side rule
+  engine. Use `--fast` (see above) to set categories client-side instead.
 
 ## Tests
 

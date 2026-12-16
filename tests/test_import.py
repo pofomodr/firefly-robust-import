@@ -68,13 +68,17 @@ class TestBuildSplit(unittest.TestCase):
         self.assertNotIn("category_name", split)
         self.assertNotIn("tags", split)
 
-    def test_iban_preferred(self):
-        headers = self.HEADERS + ["IBAN"]
-        mapping = {"date": "Boekdatum", "amount": "Bedrag",
-                   "source_account_iban": "IBAN"}
-        split, _ = fci.build_split(self.row() + ["NL91ABNA0417164300"],
-                                   headers, mapping, "")
-        self.assertEqual(split["source_iban"], "NL91ABNA0417164300")
+    def test_transfer_counterparty_iban_resolved(self):
+        headers = self.HEADERS + ["TegenIBAN"]
+        mapping = {"date": "Boekdatum", "amount": "Bedrag", "type": "Omschrijving",
+                   "destination_account": "Tegenrekening",
+                   "destination_account_iban": "TegenIBAN"}
+        split, _ = fci.build_split(
+            ["15-01-2024", "transfer", "10.00", "Checking", "Spaar", "NL91ABNA0417164300"],
+            headers, mapping, "", own_id="1", resolve_cp=lambda iban, name: "42")
+        self.assertEqual(split["type"], "transfer")
+        self.assertEqual(split["destination_id"], "1")   # own account
+        self.assertEqual(split["source_id"], "42")       # counterparty by IBAN
 
 
 class TestState(unittest.TestCase):
@@ -91,6 +95,7 @@ class TestState(unittest.TestCase):
 class MockAPI(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Records pushed batches; rejects anything over 50 splits."""
     seen = []
+    seen_types = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -98,6 +103,7 @@ class MockAPI(socketserver.ThreadingMixIn, http.server.HTTPServer):
             data = json.loads(self.rfile.read(n))
             ntx = len(data["transactions"])
             MockAPI.seen.append(ntx)
+            MockAPI.seen_types.append({t.get("type") for t in data["transactions"]})
             code = 200 if ntx <= 50 else 422
             body = json.dumps({"data": []}).encode()
             self.send_response(code)
@@ -113,6 +119,7 @@ class TestEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         MockAPI.seen = []
+        MockAPI.seen_types = []
         cls.srv = MockAPI(("127.0.0.1", 0), MockAPI.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -138,14 +145,33 @@ class TestEndToEnd(unittest.TestCase):
             capture_output=True, text=True)
 
     def test_batches_within_limit(self):
+        # rows are posted in chunks of at most 20 (POST_CHUNK) per HTTP call
         with tempfile.TemporaryDirectory() as d:
             csv = self.write_csv(d, rows=120)
             r = self.run_cli(csv, ["--apply"])
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("120 rows processed", r.stdout)
             self.assertIn("120 transactions pushed", r.stdout)
-            self.assertEqual(sum(MockAPI.seen[-3:]), 120)
-            self.assertTrue(all(n <= 50 for n in MockAPI.seen[-3:]))
+            self.assertEqual(sum(MockAPI.seen[-6:]), 120)   # 6 chunks of 20
+            self.assertTrue(all(n <= 20 for n in MockAPI.seen[-6:]))
+
+    def test_mixed_types_posted_in_separate_chunks(self):
+        # Firefly requires all transactions in one POST to share the same type
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mixed.csv")
+            with open(path, "w", newline="") as fh:
+                fh.write("date,description,amount,type\n")
+                for i in range(30):
+                    t = "deposit" if i % 2 else "withdrawal"
+                    fh.write("2024-01-15,desc %d,%d.00,%s\n" % (i, i % 90 + 1, t))
+            before = len(MockAPI.seen_types)
+            r = self.run_cli(path, ["--apply"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("30 transactions pushed", r.stdout)
+            new = MockAPI.seen_types[before:]
+            self.assertTrue(new)
+            for types in new:
+                self.assertEqual(len(types), 1, "mixed types in one POST: %s" % types)
 
     def test_bad_rows_reported(self):
         with tempfile.TemporaryDirectory() as d:
@@ -174,7 +200,7 @@ class TestEndToEnd(unittest.TestCase):
             r2 = self.run_cli(csv, ["--apply", "--resume"])
             self.assertEqual(r2.returncode, 0)
             self.assertIn("0 rows processed", r2.stdout)
-            self.assertEqual(len(MockAPI.seen) - before, 2)
+            self.assertEqual(len(MockAPI.seen) - before, 3)  # 60 rows = 3 chunks of 20
 
     def test_dry_run_pushes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
@@ -185,39 +211,37 @@ class TestEndToEnd(unittest.TestCase):
             self.assertIn("DRY RUN", r.stdout)
             self.assertEqual(len(MockAPI.seen), before)
 
-    def test_rejected_batch_reported(self):
+    def test_422_skipped_not_in_errors(self):
+        # HTTP 422 (duplicate/validation) is reported on stderr but must NOT
+        # end up in the errors file
         with tempfile.TemporaryDirectory() as d:
-            csv = self.write_csv(d, rows=120)
-            MockAPI.seen.append(0)  # marker, not a size
-            path = os.path.join(d, "big.csv")
+            path = os.path.join(d, "dup.csv")
             with open(path, "w", newline="") as fh:
                 fh.write("date,description,amount\n")
                 for i in range(60):
                     fh.write("2024-01-15,x,1.00\n")
-            bad_port = self.srv.server_address[1]
-            # force a 422: point at an endpoint that always rejects
-            class RejectAll(MockAPI.Handler):
+
+            class Reject422(MockAPI.Handler):
                 def do_POST(self):
                     n = int(self.headers.get("Content-Length", 0))
                     self.rfile.read(n)
-                    body = b'{"message":"nope"}'
+                    body = b'{"message":"validation failed"}'  # 422 zonder 'duplicate'
                     self.send_response(422)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-            srv2 = MockAPI(("127.0.0.1", 0), RejectAll)
+            srv2 = MockAPI(("127.0.0.1", 0), Reject422)
             threading.Thread(target=srv2.serve_forever, daemon=True).start()
             r = subprocess.run(
-                [sys.executable, os.path.join(os.path.dirname(os.path.dirname(
-                    os.path.abspath(__file__))), "firefly_csv_import.py"),
+                [sys.executable, SCRIPT,
                  path, "--url", "http://127.0.0.1:%d" % srv2.server_address[1],
                  "--token", "TEST", "--apply"],
                 capture_output=True, text=True)
-            self.assertEqual(r.returncode, 1)
-            with open(path + ".errors.json") as fh:
-                errs = json.load(fh)
-            self.assertIn("HTTP 422", errs[0]["error"])
             srv2.shutdown()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(path + ".errors.json") as fh:
+                self.assertEqual(json.load(fh), [])
+            self.assertIn("HTTP 422", r.stderr)
 
     def test_settings_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -293,7 +317,7 @@ class TestEndToEnd(unittest.TestCase):
                     n = int(self.headers.get("Content-Length", 0))
                     self.rfile.read(n)
                     body = b'{"message":"nope"}'
-                    self.send_response(422)
+                    self.send_response(400)  # non-retryable, non-duplicate -> error file
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -309,7 +333,8 @@ class TestEndToEnd(unittest.TestCase):
             down.shutdown()
 
             errs = json.load(open(csv + ".errors.json"))
-            self.assertEqual(len(errs), 2)
+            # batch fails as a whole -> per-row fallback -> one error entry per row
+            self.assertEqual(len(errs), 60)
             self.assertEqual(sum(len(e["rows"]) for e in errs), 60)
 
             r2 = subprocess.run(
