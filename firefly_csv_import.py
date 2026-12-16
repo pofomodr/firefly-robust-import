@@ -116,10 +116,16 @@ class Firefly:
             return asset_by_iban["id"], asset_by_iban["attributes"]["name"]
         if asset_by_name:
             return asset_by_name["id"], asset_by_name["attributes"]["name"]
-        res = self.request("POST", "/api/v1/accounts", {
-            "name": name, "type": "asset", "iban": iban,
-            "currency_code": currency or "EUR",
-        })
+        try:
+            res = self.request("POST", "/api/v1/accounts", {
+                "name": name, "type": "asset", "iban": iban,
+                "currency_code": currency or "EUR",
+            })
+        except urllib.error.HTTPError as e:
+            raise SystemExit("Kan asset-account %r (%s) niet aanmaken: HTTP %d %s. "
+                             "Naam/IBAN is al in gebruik door een bestaand of verwijder (soft-deleted) "
+                             "account; purge het in Firefly III (Profile > Purge) of kies een andere naam."
+                             % (name, iban, e.code, e.read()[:200]))
         acc = res.get("data", {})
         return acc.get("id"), acc.get("attributes", {}).get("name")
 
@@ -498,136 +504,136 @@ def main():
         def reactivate():
             _toggle(True)
 
-    if args.retry_errors:
-        if not os.path.exists(err_path):
-            print("No errors file found at %s" % err_path)
+    try:
+        if args.retry_errors:
+            if not os.path.exists(err_path):
+                print("No errors file found at %s" % err_path)
+                return
+            with open(err_path, encoding="utf-8") as fh:
+                old_errors = json.load(fh)
+            retry = [e for e in old_errors if e.get("rows")]
+            kept = [e for e in old_errors if not e.get("rows")]
+            print("Retrying %d failed batches (%d rows) from %s"
+                  % (len(retry), sum(len(e["rows"]) for e in retry), err_path))
+            still_failed = []
+            pushed = 0
+            for e in retry:
+                payload = {"error_if_duplicate_hash": True, "transactions": e["rows"]}
+                ok, msg = ff.push_batch(payload)
+                if ok:
+                    pushed += len(e["rows"])
+                else:
+                    still_failed.append(e)
+            with open(err_path, "w", encoding="utf-8") as fh:
+                json.dump(kept + still_failed, fh, indent=2, ensure_ascii=False)
+            print("Done: %d transactions pushed, %d batches still failing%s."
+                  % (pushed, len(still_failed), " (DRY RUN)" if not args.apply else ""))
+            if still_failed:
+                print("Remaining failures written to %s" % err_path)
+                sys.exit(1)
             return
-        with open(err_path, encoding="utf-8") as fh:
-            old_errors = json.load(fh)
-        retry = [e for e in old_errors if e.get("rows")]
-        kept = [e for e in old_errors if not e.get("rows")]
-        print("Retrying %d failed batches (%d rows) from %s"
-              % (len(retry), sum(len(e["rows"]) for e in retry), err_path))
-        still_failed = []
-        pushed = 0
-        for e in retry:
-            payload = {"error_if_duplicate_hash": True, "transactions": e["rows"]}
+
+        own_name = args.account_name or ""
+        own_id = None
+        if args.account_iban and args.account_name:
+            if ff.dry_run:
+                print("Dry-run: asset account %s (%s) would be resolved/created" % (args.account_name, args.account_iban),
+                      file=sys.stderr)
+            else:
+                own_id, name = ff.ensure_account(args.account_name, args.account_iban,
+                                                 args.account_currency or "EUR")
+                own_name = name
+                print("Account OK: id=%s name=%r" % (own_id, name), file=sys.stderr)
+        # Resolver for transfer counterparties: Firefly requires both sides of a
+        # transfer to be asset accounts, so look the destination up by IBAN (then by
+        # name) among asset accounts and create one if missing. Dry-run: no lookups.
+        cp_cache = {}
+
+        def resolve_cp(iban, name):
+            iban = (iban or "").replace(" ", "")
+            key = iban or (name or "").lower()
+            if key in cp_cache:
+                return cp_cache[key]
+            acc_id = None
+            page = 1
+            while page <= 20:
+                data = ff.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
+                items = data.get("data", [])
+                for acc in items:
+                    attrs = acc.get("attributes", {})
+                    if attrs.get("type") != "asset":
+                        continue
+                    if iban and (attrs.get("iban") or "").replace(" ", "") == iban:
+                        acc_id = acc.get("id")
+                        break
+                    if not iban and name and (attrs.get("name") or "").lower() == name.lower():
+                        acc_id = acc.get("id")
+                        break
+                if acc_id or len(items) < 50:
+                    break
+                page += 1
+            if not acc_id and iban:
+                try:
+                    res = ff.request("POST", "/api/v1/accounts", {
+                        "name": name or iban,
+                        "type": "asset",
+                        "iban": iban,
+                        "currency_code": args.account_currency or "EUR",
+                        "account_role": "defaultAsset",
+                    })
+                    acc_id = (res.get("data") or {}).get("id")
+                except urllib.error.HTTPError as e:
+                    print("Warning: kon tegenrekening %r (%s) niet aanmaken: HTTP %d %s"
+                          % (name, iban, e.code, e.read()[:200]), file=sys.stderr)
+                    acc_id = None
+            cp_cache[key] = acc_id
+            return acc_id
+
+        resolver = None if ff.dry_run else resolve_cp
+
+        errors = list(state.errors)
+        buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
+        skipped = 0
+        done = 0
+        total_pushed = 0
+
+        POST_CHUNK = 20  # server-side limiet: bij 50 tx per POST loopt PHP in max_execution_time
+
+        def post_chunk(chunk):
+            nonlocal total_pushed
+            # one HTTP call per chunk instead of per row; group_title is verplicht
+            # door Firefly bij meer dan 1 transactie per POST, en alle transacties
+            # in een POST moeten hetzelfde type hebben ( handled by per-type buffers)
+            payload = {"error_if_duplicate_hash": True,
+                       "group_title": "csv-import-row-%d" % chunk[0][0],
+                       "transactions": [split for _, split in chunk]}
             ok, msg = ff.push_batch(payload)
             if ok:
-                pushed += len(e["rows"])
-            else:
-                still_failed.append(e)
-        with open(err_path, "w", encoding="utf-8") as fh:
-            json.dump(kept + still_failed, fh, indent=2, ensure_ascii=False)
-        print("Done: %d transactions pushed, %d batches still failing%s."
-              % (pushed, len(still_failed), " (DRY RUN)" if not args.apply else ""))
-        if still_failed:
-            print("Remaining failures written to %s" % err_path)
-            sys.exit(1)
-        return
+                total_pushed += len(chunk)
+                print("\ruploaded %d/%d rows (%.0f%%)   " % (total_pushed, done, 100.0 * total_pushed / max(done, 1)),
+                      end="", file=sys.stderr)
+                return
+            # chunk rejected as a whole: retry row by row to find the offenders
+            for row_idx, split in chunk:
+                ok, msg = ff.push_batch({"error_if_duplicate_hash": True, "transactions": [split]})
+                if ok:
+                    total_pushed += 1
+                elif msg.startswith("HTTP 422"):
+                    # 422 = duplicate/validatiefout: niet in error.json, wel melden
+                    print("row %d skipped (HTTP 422): %s" % (row_idx, msg[:200]), file=sys.stderr)
+                else:
+                    errors.append({"row": row_idx, "error": msg, "rows": [split]})
 
-    own_name = args.account_name or ""
-    own_id = None
-    if args.account_iban and args.account_name:
-        if ff.dry_run:
-            print("Dry-run: asset account %s (%s) would be resolved/created" % (args.account_name, args.account_iban),
-                  file=sys.stderr)
-        else:
-            own_id, name = ff.ensure_account(args.account_name, args.account_iban,
-                                             args.account_currency or "EUR")
-            own_name = name
-            print("Account OK: id=%s name=%r" % (own_id, name), file=sys.stderr)
-    # Resolver for transfer counterparties: Firefly requires both sides of a
-    # transfer to be asset accounts, so look the destination up by IBAN (then by
-    # name) among asset accounts and create one if missing. Dry-run: no lookups.
-    cp_cache = {}
+        def flush(all=False):
+            # post per type in chunks of POST_CHUNK; all=True also posts partial chunks
+            for ttype in list(buffers):
+                buf = buffers[ttype]
+                while len(buf) >= POST_CHUNK or (all and buf):
+                    take = min(POST_CHUNK, len(buf))
+                    chunk = buf[:take]
+                    del buf[:take]
+                    post_chunk(chunk)
 
-    def resolve_cp(iban, name):
-        iban = (iban or "").replace(" ", "")
-        key = iban or (name or "").lower()
-        if key in cp_cache:
-            return cp_cache[key]
-        acc_id = None
-        page = 1
-        while page <= 20:
-            data = ff.request("GET", "/api/v1/accounts?limit=50&page=%d" % page)
-            items = data.get("data", [])
-            for acc in items:
-                attrs = acc.get("attributes", {})
-                if attrs.get("type") != "asset":
-                    continue
-                if iban and (attrs.get("iban") or "").replace(" ", "") == iban:
-                    acc_id = acc.get("id")
-                    break
-                if not iban and name and (attrs.get("name") or "").lower() == name.lower():
-                    acc_id = acc.get("id")
-                    break
-            if acc_id or len(items) < 50:
-                break
-            page += 1
-        if not acc_id and iban:
-            try:
-                res = ff.request("POST", "/api/v1/accounts", {
-                    "name": name or iban,
-                    "type": "asset",
-                    "iban": iban,
-                    "currency_code": args.account_currency or "EUR",
-                    "account_role": "defaultAsset",
-                })
-                acc_id = (res.get("data") or {}).get("id")
-            except urllib.error.HTTPError as e:
-                print("Warning: kon tegenrekening %r (%s) niet aanmaken: HTTP %d %s"
-                      % (name, iban, e.code, e.read()[:200]), file=sys.stderr)
-                acc_id = None
-        cp_cache[key] = acc_id
-        return acc_id
-
-    resolver = None if ff.dry_run else resolve_cp
-
-    errors = list(state.errors)
-    buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
-    skipped = 0
-    done = 0
-    total_pushed = 0
-
-    POST_CHUNK = 20  # server-side limiet: bij 50 tx per POST loopt PHP in max_execution_time
-
-    def post_chunk(chunk):
-        nonlocal total_pushed
-        # one HTTP call per chunk instead of per row; group_title is verplicht
-        # door Firefly bij meer dan 1 transactie per POST, en alle transacties
-        # in een POST moeten hetzelfde type hebben ( handled by per-type buffers)
-        payload = {"error_if_duplicate_hash": True,
-                   "group_title": "csv-import-row-%d" % chunk[0][0],
-                   "transactions": [split for _, split in chunk]}
-        ok, msg = ff.push_batch(payload)
-        if ok:
-            total_pushed += len(chunk)
-            print("\ruploaded %d/%d rows (%.0f%%)   " % (total_pushed, done, 100.0 * total_pushed / max(done, 1)),
-                  end="", file=sys.stderr)
-            return
-        # chunk rejected as a whole: retry row by row to find the offenders
-        for row_idx, split in chunk:
-            ok, msg = ff.push_batch({"error_if_duplicate_hash": True, "transactions": [split]})
-            if ok:
-                total_pushed += 1
-            elif msg.startswith("HTTP 422"):
-                # 422 = duplicate/validatiefout: niet in error.json, wel melden
-                print("row %d skipped (HTTP 422): %s" % (row_idx, msg[:200]), file=sys.stderr)
-            else:
-                errors.append({"row": row_idx, "error": msg, "rows": [split]})
-
-    def flush(all=False):
-        # post per type in chunks of POST_CHUNK; all=True also posts partial chunks
-        for ttype in list(buffers):
-            buf = buffers[ttype]
-            while len(buf) >= POST_CHUNK or (all and buf):
-                take = min(POST_CHUNK, len(buf))
-                chunk = buf[:take]
-                del buf[:take]
-                post_chunk(chunk)
-
-    try:
         with open(args.csv_file, newline="", encoding=args.encoding) as fh:
             total_rows = sum(1 for _ in fh) - 1  # minus header
         t_start = time.time()
