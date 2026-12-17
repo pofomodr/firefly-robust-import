@@ -111,6 +111,19 @@ class MockAPI(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            if self.path.startswith("/api/v1/accounts"):
+                body = json.dumps({"data": [{"id": "1", "attributes": {
+                    "type": "asset", "name": "Checking", "iban": "NL91ABNA0417164300"}}],
+                    "meta": {"pagination": {"total": 1}}}).encode()
+                self.send_response(200)
+            else:
+                body = json.dumps({"data": [], "meta": {"pagination": {"total": 0}}}).encode()
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, *a):
             pass
 
@@ -384,6 +397,33 @@ class TestEndToEnd(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, label + ": " + r.stderr)
                 self.assertIn("10 transactions pushed", r.stdout)
                 self.assertEqual(len(MockAPI.seen) - before, 1)
+
+    def test_skip_own_transfers(self):
+        """Rows whose counterparty IBAN is an own asset account are skipped."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "own.csv")
+            with open(path, "w", newline="") as fh:
+                fh.write("date,description,amount,cp_iban\n"
+                         "2024-01-15,supermarkt,10.00,NL12RABO0000000001\n"
+                         "2024-01-16,naar spaarrekening,500.00,NL91ABNA0417164300\n"
+                         "2024-01-17,van spaarrekening,500.00,NL91ABNA0417164300\n")
+            settings = os.path.join(d, "settings.json")
+            with open(settings, "w") as fh:
+                json.dump({
+                    "url": "http://127.0.0.1:%d" % self.port, "token": "TEST", "apply": True,
+                    "mapping": {"date": "date", "description": "description", "amount": "amount",
+                                "destination_account_iban": "cp_iban"},
+                    "account_name": "Checking", "account_iban": "NL91ABNA0417164300",
+                }, fh)
+            before = len(MockAPI.seen)
+            r = subprocess.run(
+                [sys.executable, SCRIPT, path, "--settings", settings, "--skip-own-transfers"],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("1 rows processed", r.stdout)
+            self.assertIn("1 transactions pushed", r.stdout)
+            self.assertIn("2 own-transfer rows skipped", r.stdout)
+            self.assertEqual(sum(MockAPI.seen[before:]), 1)
 
     def test_unknown_settings_key_warns(self):
         with tempfile.TemporaryDirectory() as d:

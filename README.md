@@ -136,6 +136,23 @@ where it stopped. Duplicate transactions are rejected by Firefly III
 (`error_if_duplicate_hash`), so running the same row twice does not create
 duplicates.
 
+### Multiple own accounts (e.g. checking + savings)
+
+An internal transfer between your own accounts appears in **both** account
+statements — as a debit on one side and a credit on the other, each with its own
+reference number. Importing both statements therefore books every transfer
+twice. When importing the statement of a second own account, pass
+`--skip-own-transfers`: rows whose counterparty IBAN belongs to one of your
+asset accounts are then skipped, because they are already imported from the
+other account's statement. Point `--account-name`/`--account-iban` at the
+account the CSV belongs to.
+
+```bash
+python3 firefly_csv_import.py savings.csv --settings settings.json --apply --fast \
+  --account-name "Rabobank spaarrekening" --account-iban NL13RABO1399187864 \
+  --skip-own-transfers
+```
+
 ## Settings file (recommended)
 
 Put all settings — including the Firefly III API key — in a JSON file once,
@@ -208,6 +225,7 @@ For a path, the file is read; for inline JSON it is used directly.
 | `--error-file` | `<csv>.errors.json` | Path where rejected rows/batches are written |
 | `--apply` | off | Perform the real import; without this flag it is a dry-run |
 | `--fast` | off | With `--apply`: deactivate rules during the import and set categories client-side (much faster), reactivate + verify rules afterwards |
+| `--skip-own-transfers` | off | Skip rows whose counterparty IBAN is one of your own asset accounts (see "Multiple own accounts" below) |
 | `--resume` | off | Skip the rows the previous run already processed (state file) |
 | `--retry-errors` | off | Re-push only the failed batches from the errors file and update it |
 | `--help` | — | Show all options in the terminal |

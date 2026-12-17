@@ -418,6 +418,11 @@ def main():
                     help="With --apply: deactivate all rules during the import and set categories "
                          "client-side instead (the rule engine costs ~10s per transaction server-side); "
                          "rules are reactivated afterwards")
+    ap.add_argument("--skip-own-transfers", action="store_true",
+                    help="Skip rows whose counterparty IBAN belongs to one of your own asset accounts. "
+                         "Internal transfers appear in both account statements (with different "
+                         "reference numbers), so importing both would book them twice. Use this when "
+                         "importing the statement of a second own account.")
     ap.add_argument("--resume", action="store_true", help="Skip the first N rows recorded in the state file")
     ap.add_argument("--retry-errors", action="store_true",
                     help="Re-push only the failed batches from the errors file, then update it")
@@ -591,9 +596,27 @@ def main():
 
         resolver = None if ff.dry_run else resolve_cp
 
+        # IBANs of all own asset accounts, to skip internal transfers on request
+        own_ibans = set()
+        if args.skip_own_transfers and not ff.dry_run:
+            if args.account_iban:
+                own_ibans.add(args.account_iban.replace(" ", ""))
+            page = 1
+            while page <= 50:
+                data = ff.request("GET", "/api/v1/accounts?type=asset&limit=50&page=%d" % page)
+                for acc in data.get("data", []):
+                    ib = (acc["attributes"].get("iban") or "").replace(" ", "")
+                    if ib:
+                        own_ibans.add(ib)
+                if len(data.get("data", [])) < 50:
+                    break
+                page += 1
+            print("Skip own transfers: %d eigen asset-IBANs geladen" % len(own_ibans), file=sys.stderr)
+
         errors = list(state.errors)
         buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
         skipped = 0
+        own_skipped = 0
         done = 0
         total_pushed = 0
 
@@ -646,6 +669,14 @@ def main():
                     continue
                 if not any(cell.strip() for cell in row):
                     continue
+                if own_ibans:
+                    cols = mapping.get("destination_account_iban", "destination_account_iban")
+                    if isinstance(cols, list):
+                        cols = cols[0] if cols else ""
+                    dst_iban = (dict(zip(headers, row)).get(cols) or "").replace(" ", "")
+                    if dst_iban in own_ibans:
+                        own_skipped += 1
+                        continue
                 try:
                     split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
                                                      own_id, resolver)
@@ -689,6 +720,8 @@ def main():
 
     print("Done: %d rows processed, %d transactions pushed%s."
           % (done, total_pushed, " (DRY RUN)" if not args.apply else ""))
+    if own_skipped:
+        print("%d own-transfer rows skipped (--skip-own-transfers)" % own_skipped)
     if errors:
         print("%d batch/row errors written to %s" % (len(errors), err_file))
         sys.exit(1)
