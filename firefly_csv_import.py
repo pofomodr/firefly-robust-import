@@ -176,7 +176,7 @@ def normalize_nl_amount(raw):
 
 
 def build_split(row, headers, mapping, date_fmt, number_format="standard", own_name="", own_id=None,
-                resolve_cp=None):
+                resolve_cp=None, own_ibans=None):
     """Convert one CSV row to a Firefly III transaction-split dict."""
     rec = dict(zip(headers, row))
 
@@ -201,6 +201,12 @@ def build_split(row, headers, mapping, date_fmt, number_format="standard", own_n
         ttype = "withdrawal" if sign < 0 else "deposit"  # derive from the sign
     else:
         ttype = "withdrawal"
+
+    # a row whose counterparty IBAN is one of our own asset accounts is always
+    # an internal transfer, whatever the bank's code column says
+    dst_iban_raw = get("destination_account_iban")
+    if own_ibans and dst_iban_raw.replace(" ", "") in own_ibans:
+        ttype = "transfer"
 
     famount = get("foreign_amount")
     if number_format == "nl" and famount:
@@ -596,9 +602,10 @@ def main():
 
         resolver = None if ff.dry_run else resolve_cp
 
-        # IBANs of all own asset accounts, to skip internal transfers on request
+        # IBANs of all own asset accounts: used to recognise internal transfers
+        # (counterparty = own account) and optionally to skip them on request
         own_ibans = set()
-        if args.skip_own_transfers and not ff.dry_run:
+        if not ff.dry_run:
             if args.account_iban:
                 own_ibans.add(args.account_iban.replace(" ", ""))
             page = 1
@@ -611,7 +618,9 @@ def main():
                 if len(data.get("data", [])) < 50:
                     break
                 page += 1
-            print("Skip own transfers: %d eigen asset-IBANs geladen" % len(own_ibans), file=sys.stderr)
+            print("Eigen asset-IBANs geladen: %d" % len(own_ibans), file=sys.stderr)
+            if args.skip_own_transfers:
+                print("--skip-own-transfers actief: interne overboekingen worden overgeslagen", file=sys.stderr)
 
         errors = list(state.errors)
         buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
@@ -679,7 +688,7 @@ def main():
                         continue
                 try:
                     split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
-                                                     own_id, resolver)
+                                                     own_id, resolver, own_ibans)
                 except Exception as e:
                     # one bad row must not kill the whole import
                     errors.append({"row": idx, "error": "build_split failed: %s" % e})

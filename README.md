@@ -140,11 +140,14 @@ duplicates.
 
 An internal transfer between your own accounts appears in **both** account
 statements — as a debit on one side and a credit on the other, each with its own
-reference number. Importing both statements therefore books every transfer
-twice. When importing the statement of a second own account, pass
-`--skip-own-transfers`: rows whose counterparty IBAN belongs to one of your
-asset accounts are then skipped, because they are already imported from the
-other account's statement. Point `--account-name`/`--account-iban` at the
+reference number. The importer recognises such rows automatically: when the
+counterparty IBAN (`destination_account_iban`) belongs to one of your own asset
+accounts, the row is always booked as a `transfer` between the two accounts,
+regardless of the bank's code column. When importing the statement of a
+second own account, also pass `--skip-own-transfers`: those rows are then
+skipped, because they were already imported from the other account's
+statement (importing both would book every transfer twice, since the reference
+numbers differ per statement). Point `--account-name`/`--account-iban` at the
 account the CSV belongs to.
 
 ```bash

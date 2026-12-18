@@ -68,6 +68,23 @@ class TestBuildSplit(unittest.TestCase):
         self.assertNotIn("category_name", split)
         self.assertNotIn("tags", split)
 
+    def test_own_iban_forces_transfer(self):
+        # a row whose counterparty IBAN is an own asset account is always a transfer
+        headers = self.HEADERS + ["TegenIBAN"]
+        mapping = {"date": "Boekdatum", "amount": "Bedrag", "type": "Omschrijving",
+                   "destination_account": "Tegenrekening",
+                   "destination_account_iban": "TegenIBAN"}
+        split, _ = fci.build_split(
+            ["15-01-2024", "bogus-code", "-10.00", "Checking", "Spaar", "NL91ABNA0417164300"],
+            headers, mapping, "", "nl", own_id="1", own_ibans={"NL91ABNA0417164300"})
+        self.assertEqual(split["type"], "transfer")
+        self.assertEqual(split["source_id"], "1")
+        # without the IBAN in own_ibans the code column decides (withdrawal fallback)
+        split2, _ = fci.build_split(
+            ["15-01-2024", "bogus-code", "-10.00", "Checking", "Spaar", "NL91ABNA0417164300"],
+            headers, mapping, "", "nl", own_id="1", own_ibans=set())
+        self.assertEqual(split2["type"], "withdrawal")
+
     def test_transfer_counterparty_iban_resolved(self):
         headers = self.HEADERS + ["TegenIBAN"]
         mapping = {"date": "Boekdatum", "amount": "Bedrag", "type": "Omschrijving",
