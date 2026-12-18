@@ -464,7 +464,12 @@ def main():
     rules = None
     reactivate = None
     if args.fast and args.apply:
+        import signal
         from concurrent.futures import ThreadPoolExecutor
+
+        def _sigterm(signum, frame):
+            raise SystemExit(128 + signum)  # triggers the finally -> rules restored
+        signal.signal(signal.SIGTERM, _sigterm)
         rules = list_rules(ff)
         active_ids = [r["id"] for r in rules if r["attributes"].get("active")]
 
@@ -678,7 +683,7 @@ def main():
                     continue
                 if not any(cell.strip() for cell in row):
                     continue
-                if own_ibans:
+                if own_ibans and args.skip_own_transfers:
                     cols = mapping.get("destination_account_iban", "destination_account_iban")
                     if isinstance(cols, list):
                         cols = cols[0] if cols else ""
