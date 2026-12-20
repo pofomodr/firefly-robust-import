@@ -610,6 +610,7 @@ def main():
         # IBANs of all own asset accounts: used to recognise internal transfers
         # (counterparty = own account) and optionally to skip them on request
         own_ibans = set()
+        own_iban = args.account_iban.replace(" ", "") if args.account_iban else None
         if not ff.dry_run:
             if args.account_iban:
                 own_ibans.add(args.account_iban.replace(" ", ""))
@@ -624,8 +625,10 @@ def main():
                     break
                 page += 1
             print("Eigen asset-IBANs geladen: %d" % len(own_ibans), file=sys.stderr)
-            if args.skip_own_transfers:
-                print("--skip-own-transfers actief: interne overboekingen worden overgeslagen", file=sys.stderr)
+        # rows to an own IBAN are forced to transfers, except to the account's own IBAN
+        transfer_ibans = own_ibans - ({own_iban} if own_iban else set())
+        if args.skip_own_transfers:
+            print("--skip-own-transfers actief: interne overboekingen worden overgeslagen", file=sys.stderr)
 
         errors = list(state.errors)
         buffers = {}          # type -> [(row_idx, split), ...]; grows until POST_CHUNK per type
@@ -693,7 +696,7 @@ def main():
                         continue
                 try:
                     split, journal_id = build_split(row, headers, mapping, py_fmt, args.number_format, own_name,
-                                                     own_id, resolver, own_ibans)
+                                                     own_id, resolver, transfer_ibans)
                 except Exception as e:
                     # one bad row must not kill the whole import
                     errors.append({"row": idx, "error": "build_split failed: %s" % e})
